@@ -56,22 +56,32 @@ hermes_webhook_allow_from: []
 # public internet in the clear. A reverse proxy is its own verb; until it exists, keep
 # `hermes_webhook_allow_from` tight and treat the payloads as readable in transit.
 
-# MODEL. Hermes rejects a model with less than 64,000 tokens of context AT STARTUP, so a wrong
-# value here is a service that will not come up rather than one that misbehaves later. Sonnet 5.5
-# has a 1M window, so that check is not a constraint.
+# MODEL. Three keys, not one — and this role had it wrong until 2026-12-09.
 #
-# Chosen (owner, 2026-12-09) over Opus for this workload: the agent interprets a sentence and
-# calls a tool — it does not write code or reason deeply, which is the owner's own argument. At
-# $2/$10 per MTok and roughly twelve invoice conversations a year the bill is under $2; Haiku 5.5
-# is worth testing too, since at $0.10/$0.50 it costs nothing to learn whether it clears the
-# tool-calling bar that llama3.2:3b failed.
+# It set a flat `model: <provider>/<id>`, which is what `config get model` echoes back, so it
+# looked right. It is not what Hermes reads. Running a turn with no provider configured printed
+# the real shape:
 #
-# UNVERIFIED STRING. `hermes model` is an interactive picker that fetches each provider's live
-# /v1/models list, so it cannot be used unattended and cannot be consulted before an API key
-# exists. The shape matches what Hermes already had (`provider/model-id`) and the id is the
-# documented API one. The previous value here was invented by this role and never validated
-# either — confirm with `hermes config check` once the key lands.
-hermes_model: anthropic/claude-sonnet-5-5
+#     hermes config set model.provider custom
+#     hermes config set model.base_url http://localhost:8080/v1
+#     hermes config set model.default your-model-name
+#
+# Nothing surfaced the mistake until a turn was actually driven — a reminder that `config get`
+# returning a value proves only that the value is stored, not that anything reads it.
+#
+# Hermes rejects a model with less than 64,000 tokens of context AT STARTUP; Sonnet 5.5 has a 1M
+# window, so that check is not a constraint here.
+#
+# Sonnet 5.5 chosen (owner, 2026-12-09) over Opus: the agent interprets a sentence and calls a
+# tool — it does not write code or reason deeply. At $2/$10 per MTok and roughly twelve invoice
+# conversations a year the bill is under $2. Haiku 5.5 is worth testing at $0.10/$0.50, since
+# the local models failed on tool calling rather than on language.
+hermes_model_provider: anthropic
+hermes_model_default: claude-sonnet-5-5
+
+# Only for a provider that needs an endpoint (a local Ollama, an OpenAI-compatible gateway).
+# Empty means unmanaged: the apply loop skips empty values, so Anthropic is left to its default.
+hermes_model_base_url: ""
 
 # THE WEBAPP — the gateway serves it; it is not a second process. `hermes dashboard` is the
 # DEPRECATED predecessor (upstream says so in its own UI) and must not be reached for. Bound to
@@ -96,7 +106,9 @@ hermes_webapp_port: 9120
 # would silently revert whatever the tool had turned on. Secrets still arrive via `.env`, which
 # is ours to write because it is plain environment variables with no schema to break.
 hermes_config:
-  model: "{{ hermes_model }}"
+  model.provider: "{{ hermes_model_provider }}"
+  model.default: "{{ hermes_model_default }}"
+  model.base_url: "{{ hermes_model_base_url }}"
   platforms.webhook.enabled: "{{ hermes_webhook_enabled | bool | lower }}"
   platforms.webhook.port: "{{ hermes_webhook_port }}"
   webapp.enabled: "{{ hermes_webapp_enabled | bool | lower }}"

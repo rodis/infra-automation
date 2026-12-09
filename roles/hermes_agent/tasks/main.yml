@@ -179,7 +179,12 @@
     loop: "{{ hermes_config_now.results }}"
     loop_control:
       label: "{{ item.item.key }}"
-    when: (item.stdout | default('') | trim) != (item.item.value | string)
+    when:
+      # An empty desired value means "not managed by this role" — `model.base_url` is empty for
+      # a hosted provider and set only for a local endpoint, so skipping empties is what lets
+      # one map serve both without a conditional per key.
+      - (item.item.value | string) | length > 0
+      - (item.stdout | default('') | trim) != (item.item.value | string)
     notify: Restart hermes gateway
 
   # --- service -----------------------------------------------------------------------------
