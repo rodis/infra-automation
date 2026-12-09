@@ -163,12 +163,33 @@
   # `--system` rather than a user unit: a user unit needs loginctl linger to survive logout, and
   # upstream's own guidance is the system service "on VPS or headless hosts that should come back
   # at boot".
+  # EVERY start/enable decision is passed explicitly, and that is not belt-and-braces: the flags
+  # come in `--start-now`/`--no-start-now` pairs, and with neither given the command PROMPTS.
+  # Ansible's `command` gives it no stdin, so job 7922 sat blocked for 19 minutes on one second of
+  # CPU — a hang that looks exactly like slow work until you read the process state.
+  #
+  # `--run-as-user` matters too: with `--system` the unit runs as somebody, and the service user
+  # is the one whose home holds all the state.
   - name: Install the gateway as a system service
     ansible.builtin.command:
-      cmd: "{{ hermes_cli }} gateway install --system"
+      cmd: >-
+        {{ hermes_cli }} gateway install --system
+        --run-as-user {{ hermes_user }}
+        --start-now --start-on-login --if-missing
       creates: /etc/systemd/system/hermes-gateway.service
     environment:
       HOME: "{{ hermes_home }}"
+
+  # This task runs as ROOT (it has to, to write into /etc/systemd/system) with HOME pointed at the
+  # service user's home, so anything it creates there lands root-owned — observed as
+  # "Could not back up config.yaml: Permission denied" when the hermes user next tried to write a
+  # backup. Repair it rather than leave a home the service user cannot fully use.
+  - name: Return the data directory to the service user
+    ansible.builtin.file:
+      path: "{{ hermes_data_dir }}"
+      owner: "{{ hermes_user }}"
+      group: "{{ hermes_group }}"
+      recurse: true
 
   - name: Start and enable the gateway
     ansible.builtin.systemd:
