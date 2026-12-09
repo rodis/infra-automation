@@ -49,8 +49,10 @@
     # --- names, all placeholders pending the taxonomy decision ---
     hermes_inventory_name: "Hermes: VPS"
     hermes_machine_credential_name: "Machine: Hermes VPS"
-    hermes_secrets_credential_type_name: "Hermes Agent"
-    hermes_secrets_credential_name: "Hermes Agent secrets"
+    hermes_webhook_credential_type_name: "Hermes Webhook"
+    hermes_webhook_credential_name: "Hermes Agent webhook secret"
+    hermes_model_credential_type_name: "Hermes Model"
+    hermes_model_credential_name: "Hermes Agent model key"
     hermes_template_name: "General: Hermes: Install"
     hermes_organization: Default
 
@@ -174,39 +176,68 @@
     # A custom type, because the role takes its secrets as ENVIRONMENT VARIABLES — the same way
     # roles/alloy takes Spacelift context variables. That keeps the secret out of extra_vars,
     # where it would be visible in the job's own parameters.
-    - name: Credential type for the agent's own secrets
+    # TWO credential types, not one, and job 7918 is why. A single type carrying both secrets
+    # had to be created or skipped as a unit, so a staged install with no model key ALSO dropped
+    # the webhook secret — which exists, and which the role requires. Splitting them models the
+    # real situation: these are different secrets, with different owners and different lifetimes,
+    # and one of them arrives later.
+
+    - name: Credential type for the webhook secret
       awx.awx.credential_type:
-        name: "{{ hermes_secrets_credential_type_name }}"
+        name: "{{ hermes_webhook_credential_type_name }}"
         kind: cloud
-        description: Model credential and webhook secret for the Hermes agent, injected as env vars.
+        description: HMAC fallback secret for the Hermes webhook adapter, injected as an env var.
+        inputs:
+          fields:
+            - id: hermes_webhook_secret
+              type: string
+              label: Webhook HMAC secret
+              secret: true
+          required:
+            - hermes_webhook_secret
+        injectors:
+          env:
+            HERMES_WEBHOOK_SECRET: "{{ '{{ hermes_webhook_secret }}' }}"
+        state: present
+
+    - name: Credential holding the webhook secret
+      awx.awx.credential:
+        name: "{{ hermes_webhook_credential_name }}"
+        organization: "{{ hermes_organization }}"
+        credential_type: "{{ hermes_webhook_credential_type_name }}"
+        inputs:
+          hermes_webhook_secret: "{{ hermes_webhook_secret }}"
+        state: present
+      no_log: true
+
+    - name: Credential type for the model key
+      awx.awx.credential_type:
+        name: "{{ hermes_model_credential_type_name }}"
+        kind: cloud
+        description: >-
+          Model credential for the Hermes agent, injected as an env var. Separate from the webhook
+          secret because it is a standing spend authorisation as much as a credential.
         inputs:
           fields:
             - id: hermes_anthropic_api_key
               type: string
               label: Anthropic API key
               secret: true
-            - id: hermes_webhook_secret
-              type: string
-              label: Webhook HMAC secret
-              secret: true
           required:
             - hermes_anthropic_api_key
-            - hermes_webhook_secret
         injectors:
           env:
             HERMES_ANTHROPIC_API_KEY: "{{ '{{ hermes_anthropic_api_key }}' }}"
-            HERMES_WEBHOOK_SECRET: "{{ '{{ hermes_webhook_secret }}' }}"
         state: present
       when: not (hermes_staged_install | bool)
 
-    - name: Credential holding the agent's secrets
+    - name: Credential holding the model key
       awx.awx.credential:
-        name: "{{ hermes_secrets_credential_name }}"
+        name: "{{ hermes_model_credential_name }}"
         organization: "{{ hermes_organization }}"
-        credential_type: "{{ hermes_secrets_credential_type_name }}"
+        credential_type: "{{ hermes_model_credential_type_name }}"
         inputs:
           hermes_anthropic_api_key: "{{ hermes_anthropic_api_key }}"
-          hermes_webhook_secret: "{{ hermes_webhook_secret }}"
         state: present
       no_log: true
       when: not (hermes_staged_install | bool)
@@ -225,8 +256,8 @@
         inventory: "{{ hermes_inventory_name }}"
         project: "{{ hermes_project_name }}"
         playbook: "{{ hermes_playbook }}"
-        credentials: "{{ [hermes_machine_credential_name] if (hermes_staged_install | bool)
-                          else [hermes_machine_credential_name, hermes_secrets_credential_name] }}"
+        credentials: "{{ [hermes_machine_credential_name, hermes_webhook_credential_name]
+                          + ([] if (hermes_staged_install | bool) else [hermes_model_credential_name]) }}"
         extra_vars:
           hermes_hosts: "{{ hermes_host_group }}"
           hermes_webhook_allow_from: "{{ hermes_webhook_allow_from }}"
