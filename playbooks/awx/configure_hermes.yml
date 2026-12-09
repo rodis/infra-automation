@@ -1,0 +1,228 @@
+---
+# Create the AWX objects the Hermes agent host needs: inventory, host, credentials, template.
+#
+# WHY THIS EXISTS
+#
+# `infra-objectives/CLAUDE.md` rule 1: mutate only by invoking a named, pre-existing verb, and if
+# the verb does not exist, stop and author it rather than hand-roll the change. There was no verb
+# for AWX's own configuration — no terraform for it, nothing but `canary.yml` under playbooks/awx —
+# so registering an inventory and a template meant clicking through the UI or POSTing at the API,
+# neither of which leaves anything reviewable behind. This is that missing verb.
+#
+# It is also the difference between "Hermes is installed" and "Hermes is managed": a re-run
+# converges AWX back onto what this file says, so the objects stop being hand-made artefacts that
+# nobody can reconstruct.
+#
+# THE BOOTSTRAP, which is the one awkward part
+#
+# This playbook configures AWX, so running it *from* AWX needs an AWX credential that does not
+# exist yet on the first run. It does not need to run from AWX: `awx.awx` reads CONTROLLER_HOST and
+# CONTROLLER_OAUTH_TOKEN from the environment, which is exactly what `infra-objectives/agent/run.sh`
+# injects. So the first run is local —
+#
+#   cd infra-objectives && ./agent/run.sh ansible-playbook \
+#     ../infra-automation/playbooks/awx/configure_hermes.yml
+#
+# — and it is still a named verb, because the verb is this committed file rather than an API call
+# somebody typed once. Later runs can go through AWX itself with an AAP credential.
+#
+# NAMING IS DELIBERATELY A VARIABLE (owner, 2026-12-09)
+#
+# Hermes is on trial and the AWX environment taxonomy is unsettled — `General` currently means
+# "both clusters", which a standalone VPS is not. Every object name below is a variable with a
+# placeholder default, so settling the taxonomy later is a re-run with different vars rather than
+# a rewrite. NOTE: changing a name creates a NEW object rather than renaming the old one; use the
+# `new_name` parameter these modules support, or delete the old one, or you will end up with both.
+#
+# WHAT IT DOES NOT DO
+#
+# Install the public half of the SSH key on vm2592. That is a mutation on a host, it needs the
+# existing access to bootstrap the new access, and it is better done knowingly than buried in a
+# play that is otherwise purely AWX-side. See the README.
+
+- name: Configure AWX for the Hermes agent host
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    # --- names, all placeholders pending the taxonomy decision ---
+    hermes_inventory_name: "Hermes: VPS"
+    hermes_machine_credential_name: "Machine: Hermes VPS"
+    hermes_secrets_credential_type_name: "Hermes Agent"
+    hermes_secrets_credential_name: "Hermes Agent secrets"
+    hermes_template_name: "General: Hermes: Install"
+    hermes_organization: Default
+
+    # --- the host ---
+    hermes_host_name: vm2592
+    hermes_host_address: 208.113.209.11
+    hermes_host_user: ubuntu
+    # The group the host joins, so templates can target it instead of inheriting `all`. The
+    # playbook itself is `hosts: "{{ hermes_hosts | default('all') }}"`, and a single-host
+    # inventory makes `all` correct — but the group is what keeps that true if a second agent
+    # ever lands here.
+    hermes_host_group: agents
+
+    # --- what the template runs ---
+    hermes_project_name: Infra Automation
+    hermes_playbook: playbooks/agents/install_hermes.yml
+    # Addresses allowed to reach the webhook. The role asserts this is non-empty and will not
+    # install with it empty, because this host has no cloud security groups.
+    hermes_webhook_allow_from: []
+
+    # --- secrets, from the environment (op run / AWX), never from this file ---
+    hermes_vm_ssh_key: "{{ lookup('env', 'HERMES_VM_SSH_KEY') }}"
+    hermes_anthropic_api_key: "{{ lookup('env', 'HERMES_ANTHROPIC_API_KEY') }}"
+    hermes_webhook_secret: "{{ lookup('env', 'HERMES_WEBHOOK_SECRET') }}"
+
+  tasks:
+    # Fail before creating half the objects. A partial run leaves AWX holding an inventory and a
+    # host with no credential, which looks configured and cannot launch.
+    - name: Refuse to run without the controller endpoint
+      ansible.builtin.assert:
+        that:
+          - lookup('env', 'CONTROLLER_HOST') | length > 0
+          - lookup('env', 'CONTROLLER_OAUTH_TOKEN') | length > 0
+        fail_msg: >-
+          CONTROLLER_HOST / CONTROLLER_OAUTH_TOKEN are not set. Run this through
+          `infra-objectives/agent/run.sh`, which injects both, or supply an AAP credential when
+          launching it from AWX.
+        quiet: true
+
+    - name: Refuse to create a machine credential with no key
+      ansible.builtin.assert:
+        that: hermes_vm_ssh_key | length > 0
+        fail_msg: >-
+          HERMES_VM_SSH_KEY is empty. Generate a key dedicated to this host, keep the private half
+          in agent-ops, and install the public half on the host first — do not reuse a personal
+          key for an unattended service.
+        quiet: true
+      no_log: true
+
+    - name: Refuse to create a secrets credential with nothing in it
+      ansible.builtin.assert:
+        that:
+          - hermes_anthropic_api_key | length > 0
+          - hermes_webhook_secret | length >= 32
+        fail_msg: >-
+          HERMES_ANTHROPIC_API_KEY or HERMES_WEBHOOK_SECRET is missing (the webhook secret must be
+          at least 32 characters — upstream refuses a route without one, so a short secret is the
+          only way to end up with a weak endpoint that actually runs).
+        quiet: true
+      no_log: true
+
+    # --- inventory and host ---------------------------------------------------------------
+
+    # STATIC, and that is forced rather than chosen: vm2592 is on DreamHost's newer cloud, which
+    # has no API, so there is no metadata for a constructed inventory's keyed_groups to read. The
+    # same is true of `Watcher: VPS` and `Monitoring: VPS`, which is why both are static too.
+    - name: Inventory
+      awx.awx.inventory:
+        name: "{{ hermes_inventory_name }}"
+        organization: "{{ hermes_organization }}"
+        description: >-
+          The agent host. Static because the cloud it runs on has no API. Managed by
+          playbooks/awx/configure_hermes.yml — change it there, not here.
+        state: present
+
+    - name: Host
+      awx.awx.host:
+        name: "{{ hermes_host_name }}"
+        inventory: "{{ hermes_inventory_name }}"
+        variables:
+          ansible_host: "{{ hermes_host_address }}"
+          ansible_user: "{{ hermes_host_user }}"
+        state: present
+
+    - name: Group
+      awx.awx.group:
+        name: "{{ hermes_host_group }}"
+        inventory: "{{ hermes_inventory_name }}"
+        hosts:
+          - "{{ hermes_host_name }}"
+        state: present
+
+    # --- credentials ------------------------------------------------------------------------
+
+    - name: Machine credential
+      awx.awx.credential:
+        name: "{{ hermes_machine_credential_name }}"
+        organization: "{{ hermes_organization }}"
+        credential_type: Machine
+        inputs:
+          username: "{{ hermes_host_user }}"
+          ssh_key_data: "{{ hermes_vm_ssh_key }}"
+          become_method: sudo
+        state: present
+      no_log: true
+
+    # A custom type, because the role takes its secrets as ENVIRONMENT VARIABLES — the same way
+    # roles/alloy takes Spacelift context variables. That keeps the secret out of extra_vars,
+    # where it would be visible in the job's own parameters.
+    - name: Credential type for the agent's own secrets
+      awx.awx.credential_type:
+        name: "{{ hermes_secrets_credential_type_name }}"
+        kind: cloud
+        description: Model credential and webhook secret for the Hermes agent, injected as env vars.
+        inputs:
+          fields:
+            - id: hermes_anthropic_api_key
+              type: string
+              label: Anthropic API key
+              secret: true
+            - id: hermes_webhook_secret
+              type: string
+              label: Webhook HMAC secret
+              secret: true
+          required:
+            - hermes_anthropic_api_key
+            - hermes_webhook_secret
+        injectors:
+          env:
+            HERMES_ANTHROPIC_API_KEY: "{{ '{{ hermes_anthropic_api_key }}' }}"
+            HERMES_WEBHOOK_SECRET: "{{ '{{ hermes_webhook_secret }}' }}"
+        state: present
+
+    - name: Credential holding the agent's secrets
+      awx.awx.credential:
+        name: "{{ hermes_secrets_credential_name }}"
+        organization: "{{ hermes_organization }}"
+        credential_type: "{{ hermes_secrets_credential_type_name }}"
+        inputs:
+          hermes_anthropic_api_key: "{{ hermes_anthropic_api_key }}"
+          hermes_webhook_secret: "{{ hermes_webhook_secret }}"
+        state: present
+      no_log: true
+
+    # --- the template -------------------------------------------------------------------------
+
+    # Inventory is BOUND here rather than prompted. Almost every template in this AWX has
+    # `inventory: null` with ask_inventory_on_launch, because they are cluster verbs that need
+    # aiming. This one is not: it installs one application on one host, and a prompt would only
+    # create the opportunity to aim it somewhere it must never run.
+    - name: Job template
+      awx.awx.job_template:
+        name: "{{ hermes_template_name }}"
+        job_type: run
+        organization: "{{ hermes_organization }}"
+        inventory: "{{ hermes_inventory_name }}"
+        project: "{{ hermes_project_name }}"
+        playbook: "{{ hermes_playbook }}"
+        credentials:
+          - "{{ hermes_machine_credential_name }}"
+          - "{{ hermes_secrets_credential_name }}"
+        extra_vars:
+          hermes_hosts: "{{ hermes_host_group }}"
+          hermes_webhook_allow_from: "{{ hermes_webhook_allow_from }}"
+        become_enabled: true
+        ask_variables_on_launch: true    # so an upgrade run can pass -e hermes_update=true
+        state: present
+
+    - name: Report what to launch
+      ansible.builtin.debug:
+        msg: >-
+          Registered "{{ hermes_template_name }}" -> {{ hermes_playbook }} against
+          "{{ hermes_inventory_name }}" ({{ hermes_host_name }}).
+          {{ 'WEBHOOK ALLOW-LIST IS EMPTY — the role will refuse to install until it is set.'
+             if (hermes_webhook_allow_from | length == 0) else '' }}
