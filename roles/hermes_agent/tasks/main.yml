@@ -277,6 +277,20 @@
     changed_when: "'Skipping' not in hermes_ufw.stdout"
     when: hermes_webhook_enabled | bool
 
+  # The Webapp listens on 0.0.0.0 so that its sign-in gate is active (see the comment beside
+  # `hermes_webapp_host`). This is what keeps that from meaning "on the internet": the only route
+  # in is an SSH tunnel, which arrives on loopback inside the box and never crosses this rule.
+  # Explicit DENY rather than relying on the default policy, so the intent is legible in
+  # `ufw status` to whoever reads it next.
+  - name: Close the Webapp port to the network
+    ansible.builtin.command:
+      cmd: >-
+        ufw deny {{ hermes_webapp_port }}/tcp
+        comment "Hermes Webapp: tunnel only, never from the network"
+    register: hermes_ufw_webapp
+    changed_when: "'Skipping' not in hermes_ufw_webapp.stdout"
+    when: hermes_webapp_enabled | bool
+
   # --- prove it is actually up -----------------------------------------------------------------
 
   # A real endpoint, not a PID check. That distinction is this estate's own scar: n8n's workers

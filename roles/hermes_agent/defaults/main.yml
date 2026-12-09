@@ -57,15 +57,34 @@ hermes_webhook_allow_from: []
 # `hermes_webhook_allow_from` tight and treat the payloads as readable in transit.
 
 # MODEL. Hermes rejects a model with less than 64,000 tokens of context AT STARTUP, so a wrong
-# value here is a service that will not come up rather than one that misbehaves later.
-hermes_model: anthropic/claude-opus-4-6
+# value here is a service that will not come up rather than one that misbehaves later. Sonnet 5.5
+# has a 1M window, so that check is not a constraint.
+#
+# Chosen (owner, 2026-12-09) over Opus for this workload: the agent interprets a sentence and
+# calls a tool — it does not write code or reason deeply, which is the owner's own argument. At
+# $2/$10 per MTok and roughly twelve invoice conversations a year the bill is under $2; Haiku 5.5
+# is worth testing too, since at $0.10/$0.50 it costs nothing to learn whether it clears the
+# tool-calling bar that llama3.2:3b failed.
+#
+# UNVERIFIED STRING. `hermes model` is an interactive picker that fetches each provider's live
+# /v1/models list, so it cannot be used unattended and cannot be consulted before an API key
+# exists. The shape matches what Hermes already had (`provider/model-id`) and the id is the
+# documented API one. The previous value here was invented by this role and never validated
+# either — confirm with `hermes config check` once the key lands.
+hermes_model: anthropic/claude-sonnet-5-5
 
 # THE WEBAPP — the gateway serves it; it is not a second process. `hermes dashboard` is the
 # DEPRECATED predecessor (upstream says so in its own UI) and must not be reached for. Bound to
 # loopback: upstream's `--insecure` is now a no-op and "a public bind always requires an auth
 # provider", so reaching it means an SSH tunnel, the same shape as Dagu on the watcher VPS.
 hermes_webapp_enabled: true
-hermes_webapp_host: 127.0.0.1
+# 0.0.0.0, DELIBERATELY, and it is safer than the loopback bind it replaces (owner, 2026-12-09).
+# On a loopback bind Hermes serves the Webapp with NO sign-in at all and the only way in is a
+# one-use ticket valid for 60 seconds, which is unusable through an SSH tunnel. Binding wider
+# turns the sign-in gate on — upstream: "a public bind always requires an auth provider" — so the
+# password set with `hermes webapp password` starts being enforced. The port is then closed by an
+# explicit ufw DENY below, so the only route in remains the tunnel, now behind a login.
+hermes_webapp_host: 0.0.0.0
 hermes_webapp_port: 9120
 
 # EVERY non-secret setting this role manages, applied with `hermes config set`.
