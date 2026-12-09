@@ -1,0 +1,10 @@
+---
+# `restart`, not `reload`: upstream maps `systemctl reload hermes-gateway` to SIGUSR1, which is a
+# graceful drain AND EXIT rather than a config reload. Reloading to pick up a changed config would
+# therefore stop the service and rely on Restart=always to bring it back — a restart with extra
+# steps and a worse name.
+- name: Restart hermes gateway
+  ansible.builtin.systemd:
+    name: hermes-gateway
+    state: restarted
+    daemon_reload: true

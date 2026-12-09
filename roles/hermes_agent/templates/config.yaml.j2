@@ -1,0 +1,31 @@
+{{ ansible_managed | comment }}
+# Non-secret settings. Secrets are in .env beside this file.
+#
+# DO NOT EDIT ON THE HOST — rewritten on every run of the job template.
+
+model: {{ hermes_model }}
+
+{% if hermes_webhook_enabled | bool %}
+platforms:
+  webhook:
+    enabled: true
+    port: {{ hermes_webhook_port }}
+    extra:
+      # Routes are added here as the reconciler grows stages that need a human. Each one needs a
+      # secret or the adapter refuses to start; WEBHOOK_SECRET in .env is the fallback.
+      #
+      # Two modes, and the choice per route is deliberate:
+      #   deliver_only: true   — posts the rendered template verbatim, no model call, no context.
+      #                          This is the DEGRADED path: it is what still works when the agent
+      #                          itself is unavailable, so the process goes quiet rather than mute.
+      #   deliver_only: false  — starts an agent run, which composes the message and therefore
+      #                          owns the conversation that follows.
+      routes: {}
+{% endif %}
+
+{% if not (hermes_telegram_enabled | bool) %}
+# No Telegram adapter yet (owner, 2026-12-09). The bot credential is blocked on the task
+# `unattended-build-notifications`. The gateway runs headless until then: the webhook accepts
+# requests and the CLI works, there is simply nobody to deliver to. Turning this on is
+# `hermes_telegram_enabled: true` plus the bot token in the AWX credential.
+{% endif %}

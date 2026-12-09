@@ -1,0 +1,73 @@
+---
+# Hermes Agent — the conversational agent that sits between the owner and the reconciler
+# (ADR 0012's amendment "a conversation is a channel, not a stage kind").
+#
+# WHERE IT RUNS, and why not the cluster: Hermes keeps durable state (its memory, webhook
+# subscriptions, MCP tokens, a delivery ledger) under one home directory, and the Kubernetes
+# cluster has NO persistent storage at all — no StorageClass, no PVC, which is the same reason
+# the CraftMyPDF n8n node dies on every pod restart. An agent whose whole value is remembering
+# things does not belong on a cluster that forgets. It also must not depend on what it reports
+# about: if it ran on the cluster, a cluster failure would take out both the problem and the
+# notification about it.
+
+hermes_user: hermes
+hermes_group: hermes
+# The service user's HOME. HERMES_HOME is deliberately NOT set: Hermes derives the systemd unit
+# name from the home, and only the default `~/.hermes` yields the clean `hermes-gateway`. Any
+# other home gets `hermes-gateway-<hash>`, which makes every journalctl line in every runbook
+# host-specific for no gain.
+hermes_home: /opt/hermes
+hermes_data_dir: "{{ hermes_home }}/.hermes"
+# The installer's own git checkout, which is where the deployed REVISION can be read from.
+hermes_checkout: "{{ hermes_data_dir }}/hermes-agent"
+hermes_cli: "{{ hermes_home }}/.local/bin/hermes"
+
+# INSTALL. Upstream supports exactly one method: a source installer fetched over the network.
+# There is no PyPI distribution, no `uv tool install`, no pipx — checked 2026-12-09 against the
+# installation and quickstart docs. So this role pipes a remote script into bash, which is a thing
+# worth being uncomfortable about and is recorded here rather than buried: it is upstream's only
+# supported path, and the decision to accept it was taken knowingly (owner, 2026-12-09).
+hermes_install_url: https://hermesagent.com/install.sh
+# `stable` or `main`. NOT a version pin — see the README. Upstream documents no way to install a
+# specific release, so this is the only lever there is.
+hermes_channel: stable
+# Browser and computer-use pull a full pinned Chromium onto the box. Nothing in the reconciler
+# conversation needs either, and leaving them out is most of the install's weight.
+hermes_skip_browser: true
+hermes_skip_computer_use: true
+
+# UPDATES are deliberate, never incidental. The install task is guarded by `creates:`, so a
+# re-run of this role converges CONFIG without moving the code. Pass `-e hermes_update=true` to
+# take whatever the channel currently offers — which is an unpinned jump, by upstream's design.
+hermes_update: false
+
+# WEBHOOK — how the reconciler reaches the agent. Required: upstream fails the adapter at startup
+# if a route has no secret, so there is no "temporarily open" state to drift into.
+hermes_webhook_enabled: true
+hermes_webhook_port: 8644
+# Addresses allowed to reach the webhook port. NO DEFAULT ON PURPOSE: this VPS has no cloud
+# security groups (that is a property of the newer DreamHost cloud, not an oversight), so ufw is
+# the only network control there is, and a role that defaulted to "anywhere" would quietly publish
+# an agent endpoint to the internet. The role asserts this is non-empty.
+hermes_webhook_allow_from: []
+
+# TLS is NOT handled here (owner, 2026-12-09: "TLS later"). The webhook is plain HTTP carrying an
+# HMAC signature, which gives integrity but not confidentiality — invoice contents would cross the
+# public internet in the clear. A reverse proxy is its own verb; until it exists, keep
+# `hermes_webhook_allow_from` tight and treat the payloads as readable in transit.
+
+# MODEL. Hermes rejects a model with less than 64,000 tokens of context AT STARTUP, so a wrong
+# value here is a service that will not come up rather than one that misbehaves later.
+hermes_model: anthropic/claude-opus-4-6
+
+# SECRETS arrive as environment variables from an AWX credential (owner, 2026-12-09), matching how
+# every other role in this repo takes them — see roles/alloy, which reads Spacelift context vars
+# the same way. Nothing secret is ever written to this repo; the template that consumes these is
+# `no_log` and the file it writes is 0600.
+hermes_anthropic_api_key: "{{ lookup('env', 'HERMES_ANTHROPIC_API_KEY') }}"
+hermes_webhook_secret: "{{ lookup('env', 'HERMES_WEBHOOK_SECRET') }}"
+
+# TELEGRAM is NOT configured yet (owner, 2026-12-09: "we'll connect to Telegram later"). The bot
+# credential is blocked on the task `unattended-build-notifications`. The gateway runs headless
+# without it; this flag exists so turning it on later is a variable rather than a rewrite.
+hermes_telegram_enabled: false

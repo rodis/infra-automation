@@ -1,0 +1,26 @@
+---
+# Install Hermes Agent on the agent host.
+#
+# Thin on purpose, like playbooks/observability/install_alloy.yml: the work lives in
+# roles/hermes_agent so that one definition serves the host, and what varies — which host, which
+# credential, which addresses may reach the webhook — stays in AWX where it is already modelled.
+#
+# `hosts: all` with an override, matching install_alloy: the job template's inventory already
+# narrows this to the agent host, and `hermes_hosts` is for running it by hand against something
+# specific.
+#
+# WHAT IT MUTATES: installs packages, creates a system user, fetches and runs upstream's installer,
+# writes config under the service user's home, installs and starts a systemd unit, and opens one
+# ufw port to named addresses. It is re-runnable: an ordinary run converges configuration and
+# leaves the installed code alone (see the role's README for why version is not under its control).
+
+- name: Install Hermes Agent
+  hosts: "{{ hermes_hosts | default('all') }}"
+  become: true
+
+  roles:
+    # By relative path rather than by name, for the reason install_alloy.yml records: this repo
+    # has no root-level role path that both AWX and Spacelift resolve, and adding one would
+    # newly apply playbooks/ansible.cfg's ssh settings to AWX jobs — a behaviour change with no
+    # business riding along with a new role.
+    - role: ../../roles/hermes_agent

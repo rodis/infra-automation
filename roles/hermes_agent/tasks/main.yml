@@ -1,0 +1,218 @@
+---
+
+  # --- refuse the configurations that look healthy and are not ------------------------------
+  #
+  # Same reflex as roles/alloy: a collector that ships nowhere starts, runs, and looks fine from
+  # every angle except the one that matters. The equivalents here are an agent with no model
+  # credential (answers nothing, stays green) and a webhook open to the internet (works
+  # perfectly, which is the problem).
+
+  - name: Refuse a webhook with no model credential
+    ansible.builtin.assert:
+      that: hermes_anthropic_api_key | length > 0
+      fail_msg: >-
+        HERMES_ANTHROPIC_API_KEY is not set. It comes from the AWX credential on the job
+        template. Without it the gateway still starts and every agent turn fails at the first
+        model call, which reads as "the agent is ignoring me" rather than as a misconfiguration.
+      quiet: true
+    no_log: true
+    run_once: true
+
+  - name: Refuse a webhook with no secret
+    ansible.builtin.assert:
+      that: hermes_webhook_secret | length >= 32
+      fail_msg: >-
+        HERMES_WEBHOOK_SECRET is missing or shorter than 32 characters. Upstream fails the
+        webhook adapter at startup without a secret, so a short one is the only way to end up
+        with a weak endpoint that actually runs.
+      quiet: true
+    no_log: true
+    run_once: true
+    when: hermes_webhook_enabled | bool
+
+  - name: Refuse a webhook reachable from anywhere
+    ansible.builtin.assert:
+      that: hermes_webhook_allow_from | length > 0
+      fail_msg: >-
+        hermes_webhook_allow_from is empty. This host has no cloud security groups, so ufw is the
+        only network control between the agent and the internet. Name the reconciler's egress
+        address explicitly.
+      quiet: true
+    run_once: true
+    when: hermes_webhook_enabled | bool
+
+  # --- the host ------------------------------------------------------------------------------
+
+  # The installer needs git/curl/tar/sha256sum, and on glibc Linux it installs libatomic1 itself
+  # — by prompting for sudo. `--non-interactive` never prompts, so an unattended run would fail
+  # on exactly that package. Installing it here is what makes the unattended path work at all.
+  - name: Install the installer's prerequisites
+    ansible.builtin.apt:
+      name:
+        - git
+        - curl
+        - tar
+        - coreutils
+        - libatomic1
+      state: present
+      update_cache: true
+      cache_valid_time: 3600
+
+  - name: Create the service group
+    ansible.builtin.group:
+      name: "{{ hermes_group }}"
+      system: true
+
+  # A system account with a real home and no login shell: the installer, the CLI and the gateway
+  # all run as this user, and all of its state lives under that home.
+  - name: Create the service user
+    ansible.builtin.user:
+      name: "{{ hermes_user }}"
+      group: "{{ hermes_group }}"
+      home: "{{ hermes_home }}"
+      shell: /usr/sbin/nologin
+      system: true
+      create_home: true
+
+  - name: Secure the home directory
+    ansible.builtin.file:
+      path: "{{ hermes_home }}"
+      owner: "{{ hermes_user }}"
+      group: "{{ hermes_group }}"
+      mode: "0750"
+      state: directory
+
+  # --- install -------------------------------------------------------------------------------
+
+  # Guarded by `creates:`, so re-running this role converges CONFIGURATION without moving CODE.
+  # That distinction is the whole reason updates are a separate, opt-in task below: upstream
+  # offers no version pin, so every install takes "latest stable", and an unguarded install task
+  # would make an ordinary config run into an unannounced upgrade.
+  #
+  # `shell` rather than `command`: this is a pipeline, and upstream documents no other method.
+  - name: Install Hermes Agent
+    ansible.builtin.shell:
+      cmd: >-
+        set -o pipefail &&
+        curl -fsSL {{ hermes_install_url | quote }} | bash -s --
+        --non-interactive
+        {% if hermes_skip_browser | bool %}--skip-browser{% endif %}
+        {% if hermes_skip_computer_use | bool %}--skip-computer-use{% endif %}
+        --channel {{ hermes_channel | quote }}
+      creates: "{{ hermes_cli }}"
+      executable: /bin/bash
+    become: true
+    become_user: "{{ hermes_user }}"
+    environment:
+      HOME: "{{ hermes_home }}"
+      HERMES_INSTALL_CHANNEL: "{{ hermes_channel }}"
+
+  # Opt-in, because it is an UNPINNED jump to whatever the channel offers today. `hermes update`
+  # is upstream's own path and regenerates the systemd unit, which is why the role must not write
+  # that unit itself.
+  - name: Update Hermes Agent to the channel head
+    ansible.builtin.command:
+      cmd: "{{ hermes_cli }} update"
+    become: true
+    become_user: "{{ hermes_user }}"
+    environment:
+      HOME: "{{ hermes_home }}"
+    when: hermes_update | bool
+    changed_when: true
+    notify: Restart hermes gateway
+
+  # --- configuration ---------------------------------------------------------------------------
+
+  # Upstream splits these deliberately and so does this role: secrets in .env, everything else in
+  # config.yaml. Templating both means the playbook is the source of truth for CONFIG even though
+  # it cannot be the source of truth for VERSION.
+  - name: Write the secret environment
+    ansible.builtin.template:
+      src: env.j2
+      dest: "{{ hermes_data_dir }}/.env"
+      owner: "{{ hermes_user }}"
+      group: "{{ hermes_group }}"
+      mode: "0600"
+    no_log: true
+    notify: Restart hermes gateway
+
+  - name: Write the non-secret configuration
+    ansible.builtin.template:
+      src: config.yaml.j2
+      dest: "{{ hermes_data_dir }}/config.yaml"
+      owner: "{{ hermes_user }}"
+      group: "{{ hermes_group }}"
+      mode: "0640"
+    notify: Restart hermes gateway
+
+  # --- service -----------------------------------------------------------------------------
+  #
+  # `hermes gateway install --system` WRITES THE UNIT; this role deliberately does not. Upstream
+  # regenerates it on update and documents specific properties (Restart=always with
+  # RestartForceExitStatus, KillMode=mixed, an ExecStop marker, SIGUSR1 on reload), and warns that
+  # an ExecStopPost kill drop-in causes an infinite restart loop. A hand-written unit here would
+  # be silently replaced on the first update, which is the worst of both.
+  #
+  # `--system` rather than a user unit: a user unit needs loginctl linger to survive logout, and
+  # upstream's own guidance is the system service "on VPS or headless hosts that should come back
+  # at boot".
+  - name: Install the gateway as a system service
+    ansible.builtin.command:
+      cmd: "{{ hermes_cli }} gateway install --system"
+      creates: /etc/systemd/system/hermes-gateway.service
+    environment:
+      HOME: "{{ hermes_home }}"
+
+  - name: Start and enable the gateway
+    ansible.builtin.systemd:
+      name: hermes-gateway
+      state: started
+      enabled: true
+      daemon_reload: true
+
+  # --- network ---------------------------------------------------------------------------------
+
+  - name: Allow the webhook port from the reconciler only
+    community.general.ufw:
+      rule: allow
+      port: "{{ hermes_webhook_port }}"
+      proto: tcp
+      from_ip: "{{ item }}"
+    loop: "{{ hermes_webhook_allow_from }}"
+    when: hermes_webhook_enabled | bool
+
+  # --- prove it is actually up -----------------------------------------------------------------
+
+  # A real endpoint, not a PID check. That distinction is this estate's own scar: n8n's workers
+  # "sat broken for weeks" because liveness checked the wrong thing (task n8n-worker-liveness),
+  # and Hermes runs s6-overlay supervising several processes, so PID 1 being alive says very
+  # little. Note what this still does NOT prove: that the model provider works.
+  - name: Wait for the webhook to answer
+    ansible.builtin.uri:
+      url: "http://127.0.0.1:{{ hermes_webhook_port }}/health"
+      return_content: true
+    register: hermes_health
+    until: hermes_health.json.status | default('') == 'ok'
+    retries: 30
+    delay: 5
+    when: hermes_webhook_enabled | bool
+
+  # --- record what actually landed ---------------------------------------------------------
+
+  # Upstream publishes no version pin, so the deployed version cannot be an INPUT. It can still
+  # be a recorded OUTPUT: the installer leaves a git checkout, so the revision is exact and AWX's
+  # job history becomes the record of what is running. This is also the seam if upstream ever
+  # makes pinning possible — a `git checkout <rev>` in that directory is the shape it would take.
+  - name: Read the installed revision
+    ansible.builtin.command:
+      cmd: git -C {{ hermes_checkout | quote }} rev-parse --short HEAD
+    register: hermes_revision
+    changed_when: false
+    failed_when: false
+
+  - name: Report the installed revision
+    ansible.builtin.debug:
+      msg: >-
+        hermes-agent revision {{ hermes_revision.stdout | default('unknown') }}
+        (channel {{ hermes_channel }}, unpinned by upstream's design) —
+        gateway {{ 'healthy' if (hermes_health.json.status | default('') == 'ok') else 'not probed' }}
