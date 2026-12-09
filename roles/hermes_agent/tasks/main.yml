@@ -55,6 +55,12 @@
         - tar
         - coreutils
         - libatomic1
+        # `acl` is for ANSIBLE, not for Hermes. Every task below that runs as the service user
+        # becomes an unprivileged user from root, and Ansible hands over its temp files with
+        # setfacl; without it the fallback is a chmod mode Linux does not accept
+        # ("invalid mode: 'A+user:hermes:rx:allow'" — that is the macOS/BSD syntax), and job 7920
+        # died there. roles/alloy installs it for the neighbouring reason.
+        - acl
       state: present
       update_cache: true
       cache_valid_time: 3600
