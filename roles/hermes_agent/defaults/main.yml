@@ -67,6 +67,17 @@ hermes_model: anthropic/claude-opus-4-6
 hermes_anthropic_api_key: "{{ lookup('env', 'HERMES_ANTHROPIC_API_KEY') }}"
 hermes_webhook_secret: "{{ lookup('env', 'HERMES_WEBHOOK_SECRET') }}"
 
+# A STAGED install, opt-in and named (owner, 2026-12-09: the Anthropic account does not exist yet).
+# `true` installs a gateway that cannot answer anything — it proves the role, the AWX path, the
+# credential and the unit, and nothing else. It is opt-in rather than inferred from an empty key
+# precisely so the choice shows up in the job's extra_vars and in AWX's history, instead of a
+# silent install that looks finished.
+#
+# NOTE this is itself an open question: upstream does not document whether the gateway starts
+# cleanly with no model provider configured. The health check below is what finds out. If it does
+# not come up, that is a real answer, not a broken run.
+hermes_allow_no_model: false
+
 # TELEGRAM is NOT configured yet (owner, 2026-12-09: "we'll connect to Telegram later"). The bot
 # credential is blocked on the task `unattended-build-notifications`. The gateway runs headless
 # without it; this flag exists so turning it on later is a variable rather than a rewrite.

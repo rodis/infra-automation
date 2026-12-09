@@ -69,9 +69,19 @@
     hermes_playbook: playbooks/agents/install_hermes.yml
     # Addresses allowed to reach the webhook. The role asserts this is non-empty and will not
     # install with it empty, because this host has no cloud security groups.
-    hermes_webhook_allow_from: []
+    # The three UNTAINTED workers. All three, not just today's: this is a single-replica
+    # Deployment, and an allow-list that only knows the current node turns a routine drain into a
+    # silently broken gate. The control-plane nodes are tainted and the pod tolerates nothing, so
+    # it can never land there.
+    hermes_webhook_allow_from:
+      - 208.113.130.111   # k8s-east-node-1
+      - 208.113.133.205   # k8s-north-node-1
+      - 208.113.130.204   # k8s-north-node-2
 
     # --- secrets, from the environment (op run / AWX), never from this file ---
+    # Staged: register everything the install needs EXCEPT the model credential.
+    hermes_staged_install: "{{ (hermes_anthropic_api_key | default('', true)) | length == 0 }}"
+
     hermes_vm_ssh_key: "{{ lookup('env', 'HERMES_VM_SSH_KEY') }}"
     hermes_anthropic_api_key: "{{ lookup('env', 'HERMES_ANTHROPIC_API_KEY') }}"
     hermes_webhook_secret: "{{ lookup('env', 'HERMES_WEBHOOK_SECRET') }}"
@@ -100,10 +110,14 @@
         quiet: true
       no_log: true
 
+    # The webhook secret is non-negotiable; the model key can be absent during a staged install
+    # (owner, 2026-12-09 — the Anthropic account does not exist yet). When it is absent the
+    # credential below is not created and the template is registered without it, so launching the
+    # template still installs a working gateway that simply cannot answer.
     - name: Refuse to create a secrets credential with nothing in it
       ansible.builtin.assert:
         that:
-          - hermes_anthropic_api_key | length > 0
+          - hermes_anthropic_api_key | length > 0 or (hermes_staged_install | bool)
           - hermes_webhook_secret | length >= 32
         fail_msg: >-
           HERMES_ANTHROPIC_API_KEY or HERMES_WEBHOOK_SECRET is missing (the webhook secret must be
@@ -183,6 +197,7 @@
             HERMES_ANTHROPIC_API_KEY: "{{ '{{ hermes_anthropic_api_key }}' }}"
             HERMES_WEBHOOK_SECRET: "{{ '{{ hermes_webhook_secret }}' }}"
         state: present
+      when: not (hermes_staged_install | bool)
 
     - name: Credential holding the agent's secrets
       awx.awx.credential:
@@ -194,6 +209,7 @@
           hermes_webhook_secret: "{{ hermes_webhook_secret }}"
         state: present
       no_log: true
+      when: not (hermes_staged_install | bool)
 
     # --- the template -------------------------------------------------------------------------
 
@@ -209,12 +225,12 @@
         inventory: "{{ hermes_inventory_name }}"
         project: "{{ hermes_project_name }}"
         playbook: "{{ hermes_playbook }}"
-        credentials:
-          - "{{ hermes_machine_credential_name }}"
-          - "{{ hermes_secrets_credential_name }}"
+        credentials: "{{ [hermes_machine_credential_name] if (hermes_staged_install | bool)
+                          else [hermes_machine_credential_name, hermes_secrets_credential_name] }}"
         extra_vars:
           hermes_hosts: "{{ hermes_host_group }}"
           hermes_webhook_allow_from: "{{ hermes_webhook_allow_from }}"
+          hermes_allow_no_model: "{{ hermes_staged_install | bool }}"
         become_enabled: true
         ask_variables_on_launch: true    # so an upgrade run can pass -e hermes_update=true
         state: present
@@ -226,3 +242,6 @@
           "{{ hermes_inventory_name }}" ({{ hermes_host_name }}).
           {{ 'WEBHOOK ALLOW-LIST IS EMPTY — the role will refuse to install until it is set.'
              if (hermes_webhook_allow_from | length == 0) else '' }}
+          {{ 'STAGED: no model credential, so the gateway will install but answer nothing. Re-run
+              this with HERMES_ANTHROPIC_API_KEY set to attach it.'
+             if (hermes_staged_install | bool) else '' }}

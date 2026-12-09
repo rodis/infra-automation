@@ -9,11 +9,12 @@
 
   - name: Refuse a webhook with no model credential
     ansible.builtin.assert:
-      that: hermes_anthropic_api_key | length > 0
+      that: hermes_anthropic_api_key | length > 0 or (hermes_allow_no_model | bool)
       fail_msg: >-
         HERMES_ANTHROPIC_API_KEY is not set. It comes from the AWX credential on the job
         template. Without it the gateway still starts and every agent turn fails at the first
         model call, which reads as "the agent is ignoring me" rather than as a misconfiguration.
+        Pass `hermes_allow_no_model=true` to install a gateway that knowingly cannot answer.
       quiet: true
     no_log: true
     run_once: true
@@ -209,6 +210,14 @@
     register: hermes_revision
     changed_when: false
     failed_when: false
+
+  - name: Say plainly that this gateway cannot answer anything
+    ansible.builtin.debug:
+      msg: >-
+        INSTALLED WITHOUT A MODEL CREDENTIAL. The gateway is up and the webhook accepts requests,
+        but every agent turn will fail at the first model call. Re-run with
+        HERMES_ANTHROPIC_API_KEY set to finish the job.
+    when: hermes_anthropic_api_key | length == 0
 
   - name: Report the installed revision
     ansible.builtin.debug:
