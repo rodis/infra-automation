@@ -180,11 +180,30 @@
     loop_control:
       label: "{{ item.item.key }}"
     when:
-      # An empty desired value means "not managed by this role" — `model.base_url` is empty for
-      # a hosted provider and set only for a local endpoint, so skipping empties is what lets
-      # one map serve both without a conditional per key.
+      # An empty desired value means ENSURE ABSENT, handled by the unset task below — not
+      # "leave alone". That distinction is not pedantry: `model.base_url` was left pointing at
+      # a local Ollama endpoint while `model.provider` was switched to anthropic, which would
+      # have sent Anthropic requests to a model server on loopback. A role that can set a key
+      # but never clear one cannot converge.
       - (item.item.value | string) | length > 0
       - (item.stdout | default('') | trim) != (item.item.value | string)
+    notify: Restart hermes gateway
+
+  - name: Remove the settings this role declares empty
+    ansible.builtin.command:
+      cmd: "{{ hermes_cli }} config unset {{ item.item.key }}"
+    become_user: "{{ hermes_user }}"
+    environment:
+      HOME: "{{ hermes_home }}"
+    loop: "{{ hermes_config_now.results }}"
+    loop_control:
+      label: "{{ item.item.key }}"
+    when:
+      - (item.item.value | string) | length == 0
+      - (item.stdout | default('') | trim) | length > 0
+    register: hermes_unset
+    changed_when: "'Unset' in (hermes_unset.stdout | default(''))"
+    failed_when: false
     notify: Restart hermes gateway
 
   # --- service -----------------------------------------------------------------------------
