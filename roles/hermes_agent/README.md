@@ -70,6 +70,51 @@ runs s6-overlay supervising several processes, so PID 1 being alive says very li
 still does not prove: that the model provider works. A gateway with a dead API key is healthy here
 and useless in the chat.
 
+## The role does not write `config.yaml`
+
+It did until 2026-12-09, and that was wrong twice over.
+
+**Hermes owns that file.** It carries a `_config_version` — 57 at the time of writing — and
+migrates itself between versions. A hand-written one has no version, so Hermes rejects it:
+*"This config predates version 12 and can no longer be auto-migrated."*
+
+**And features write to it themselves.** `hermes webapp` sets `webapp.enabled: true` in it. A
+templated file would have silently reverted that on the next run, turning off something the tool
+had just turned on — the worst kind of drift, because the tool and the playbook each look correct
+in isolation.
+
+So the role converges individual KEYS through `hermes config set`, listed in `hermes_config`, and
+reads each with `config get` first so a run reports a change only when there is one. `.env` is
+still ours to write: it is plain environment variables with no schema to break.
+
+## The unit is not called `hermes-gateway`
+
+Upstream names it after the home. The default `~/.hermes` gets the clean name; anything else gets
+`hermes-gateway-<hash>`. This role's install task runs as root with `HOME` pointed at the service
+user's home, which Hermes does not treat as default — so on this host the unit is
+`hermes-gateway-6d260b40`.
+
+Job 7924 installed the service correctly and then died on `Could not find the requested service
+hermes-gateway`, which aborted the play before the firewall and health-check tasks ran. The role
+discovers the name and asserts it found one; nothing assumes it.
+
+## The webapp, not the dashboard
+
+`hermes dashboard` is **deprecated** — upstream says so in its own UI. Its replacement is the
+Webapp, which the **gateway serves** when `webapp.enabled` is true, so it needs no second process
+and inherits the unit's restart behaviour.
+
+Bound to loopback by default and left that way: upstream's `--insecure` is now a no-op, and *"a
+public bind always requires an auth provider"*. Reach it through a tunnel:
+
+```bash
+ssh -L 9120:127.0.0.1:9120 <host>
+ssh <host> 'sudo -u hermes env HOME=/opt/hermes /opt/hermes/.local/bin/hermes webapp --no-open'
+```
+
+The second command mints a one-use link valid for 60 seconds. `hermes webapp password` sets a
+reusable login instead.
+
 ## Secrets
 
 From an AWX credential, injected as environment variables, matching how `roles/alloy` takes

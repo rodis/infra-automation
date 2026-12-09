@@ -3,8 +3,11 @@
 # graceful drain AND EXIT rather than a config reload. Reloading to pick up a changed config would
 # therefore stop the service and rely on Restart=always to bring it back — a restart with extra
 # steps and a worse name.
+# `hermes_unit` is discovered in tasks/main.yml, because the unit is named after the HOME and is
+# `hermes-gateway-<hash>` for any home Hermes does not consider default. Handlers run at the end
+# of the play, by which time the fact is set.
 - name: Restart hermes gateway
   ansible.builtin.systemd:
-    name: hermes-gateway
+    name: "{{ hermes_unit }}"
     state: restarted
     daemon_reload: true

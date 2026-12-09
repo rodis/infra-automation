@@ -143,13 +143,43 @@
     no_log: true
     notify: Restart hermes gateway
 
-  - name: Write the non-secret configuration
-    ansible.builtin.template:
-      src: config.yaml.j2
-      dest: "{{ hermes_data_dir }}/config.yaml"
-      owner: "{{ hermes_user }}"
-      group: "{{ hermes_group }}"
-      mode: "0640"
+  # Hermes owns config.yaml — see the note beside `hermes_config` in defaults. We converge
+  # individual KEYS through its own CLI instead, which keeps the file's schema and version its
+  # business and ours only the values we actually care about.
+  - name: Bring the configuration to the current schema
+    ansible.builtin.command:
+      cmd: "{{ hermes_cli }} config migrate"
+    become_user: "{{ hermes_user }}"
+    environment:
+      HOME: "{{ hermes_home }}"
+    register: hermes_migrate
+    changed_when: "'no changes' not in (hermes_migrate.stdout | lower)"
+
+  # Read first, so the run reports a change only when there is one. `config get` resolves the
+  # value Hermes will actually use, not merely what is written in the file.
+  - name: Read the managed settings
+    ansible.builtin.command:
+      cmd: "{{ hermes_cli }} config get {{ item.key }}"
+    become_user: "{{ hermes_user }}"
+    environment:
+      HOME: "{{ hermes_home }}"
+    loop: "{{ hermes_config | dict2items }}"
+    loop_control:
+      label: "{{ item.key }}"
+    register: hermes_config_now
+    changed_when: false
+    failed_when: false
+
+  - name: Apply the settings that differ
+    ansible.builtin.command:
+      cmd: "{{ hermes_cli }} config set {{ item.item.key }} {{ item.item.value }}"
+    become_user: "{{ hermes_user }}"
+    environment:
+      HOME: "{{ hermes_home }}"
+    loop: "{{ hermes_config_now.results }}"
+    loop_control:
+      label: "{{ item.item.key }}"
+    when: (item.stdout | default('') | trim) != (item.item.value | string)
     notify: Restart hermes gateway
 
   # --- service -----------------------------------------------------------------------------
@@ -170,15 +200,45 @@
   #
   # `--run-as-user` matters too: with `--system` the unit runs as somebody, and the service user
   # is the one whose home holds all the state.
+  # THE UNIT NAME IS NOT `hermes-gateway`. Upstream names it after the home: the default
+  # `~/.hermes` gets the clean name, anything else gets `hermes-gateway-<hash>` — and this task
+  # runs as root with HOME pointed at the service user's home, which Hermes does not consider
+  # default. On this host it is `hermes-gateway-6d260b40`. Job 7924 installed the service
+  # correctly and then failed on `Could not find the requested service hermes-gateway`, which
+  # aborted the play before the firewall and health tasks ever ran. So: discover, never assume.
+  - name: Look for an existing gateway unit
+    ansible.builtin.shell:
+      cmd: systemctl list-unit-files --no-legend 'hermes-gateway*.service' | awk '{print $1; exit}'
+    register: hermes_unit_before
+    changed_when: false
+
   - name: Install the gateway as a system service
     ansible.builtin.command:
       cmd: >-
         {{ hermes_cli }} gateway install --system
         --run-as-user {{ hermes_user }}
         --start-now --start-on-login --if-missing
-      creates: /etc/systemd/system/hermes-gateway.service
     environment:
       HOME: "{{ hermes_home }}"
+    when: hermes_unit_before.stdout | trim | length == 0
+
+  - name: Find the gateway unit
+    ansible.builtin.shell:
+      cmd: systemctl list-unit-files --no-legend 'hermes-gateway*.service' | awk '{print $1; exit}'
+    register: hermes_unit_after
+    changed_when: false
+
+  - name: Refuse to continue without a unit
+    ansible.builtin.assert:
+      that: hermes_unit_after.stdout | trim | length > 0
+      fail_msg: >-
+        `gateway install --system` reported success but systemd knows no hermes-gateway*.service.
+        Nothing below can start, enable or health-check a service that does not exist.
+      quiet: true
+
+  - name: Remember the unit name
+    ansible.builtin.set_fact:
+      hermes_unit: "{{ hermes_unit_after.stdout | trim }}"
 
   # This task runs as ROOT (it has to, to write into /etc/systemd/system) with HOME pointed at the
   # service user's home, so anything it creates there lands root-owned — observed as
@@ -193,7 +253,7 @@
 
   - name: Start and enable the gateway
     ansible.builtin.systemd:
-      name: hermes-gateway
+      name: "{{ hermes_unit }}"
       state: started
       enabled: true
       daemon_reload: true

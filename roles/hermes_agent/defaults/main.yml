@@ -60,6 +60,30 @@ hermes_webhook_allow_from: []
 # value here is a service that will not come up rather than one that misbehaves later.
 hermes_model: anthropic/claude-opus-4-6
 
+# THE WEBAPP — the gateway serves it; it is not a second process. `hermes dashboard` is the
+# DEPRECATED predecessor (upstream says so in its own UI) and must not be reached for. Bound to
+# loopback: upstream's `--insecure` is now a no-op and "a public bind always requires an auth
+# provider", so reaching it means an SSH tunnel, the same shape as Dagu on the watcher VPS.
+hermes_webapp_enabled: true
+hermes_webapp_host: 127.0.0.1
+hermes_webapp_port: 9120
+
+# EVERY non-secret setting this role manages, applied with `hermes config set`.
+#
+# THE ROLE DOES NOT WRITE config.yaml. It did until 2026-12-09, and that was wrong twice over.
+# Hermes OWNS that file: it carries a `_config_version` (57 today) and migrates itself, so a
+# hand-written one is rejected as "predates version 12 and can no longer be auto-migrated"; and
+# features write to it themselves — `hermes webapp` sets `webapp.enabled: true` — so a template
+# would silently revert whatever the tool had turned on. Secrets still arrive via `.env`, which
+# is ours to write because it is plain environment variables with no schema to break.
+hermes_config:
+  model: "{{ hermes_model }}"
+  platforms.webhook.enabled: "{{ hermes_webhook_enabled | bool | lower }}"
+  platforms.webhook.port: "{{ hermes_webhook_port }}"
+  webapp.enabled: "{{ hermes_webapp_enabled | bool | lower }}"
+  webapp.host: "{{ hermes_webapp_host }}"
+  webapp.port: "{{ hermes_webapp_port }}"
+
 # SECRETS arrive as environment variables from an AWX credential (owner, 2026-12-09), matching how
 # every other role in this repo takes them — see roles/alloy, which reads Spacelift context vars
 # the same way. Nothing secret is ever written to this repo; the template that consumes these is
