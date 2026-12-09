@@ -337,9 +337,14 @@
   # be a recorded OUTPUT: the installer leaves a git checkout, so the revision is exact and AWX's
   # job history becomes the record of what is running. This is also the seam if upstream ever
   # makes pinning possible — a `git checkout <rev>` in that directory is the shape it would take.
+  # AS THE OWNER, not as root. git refuses a repository owned by another user — "detected
+  # dubious ownership" — so the root-run version returned nothing, and `failed_when: false`
+  # turned that into a silently blank revision rather than an error. The one compensation this
+  # role has for upstream shipping no version pin was quietly reporting nothing for a week.
   - name: Read the installed revision
     ansible.builtin.command:
       cmd: git -C {{ hermes_checkout | quote }} rev-parse --short HEAD
+    become_user: "{{ hermes_user }}"
     register: hermes_revision
     changed_when: false
     failed_when: false
@@ -351,6 +356,18 @@
         but every agent turn will fail at the first model call. Re-run with
         HERMES_ANTHROPIC_API_KEY set to finish the job.
     when: hermes_anthropic_api_key | length == 0
+
+  # Loud if it is still blank. A recorded revision is the only answer to "what is actually
+  # deployed" when the installer takes whatever the channel offers that day; silently reporting
+  # nothing is worse than not claiming to report it at all.
+  - name: Refuse to report an empty revision
+    ansible.builtin.assert:
+      that: (hermes_revision.stdout | default('') | trim) | length > 0
+      fail_msg: >-
+        Could not read the installed revision from {{ hermes_checkout }}
+        ({{ hermes_revision.stderr | default('no stderr') | trim }}). Upstream pins no version,
+        so this is the only record of what is deployed.
+      quiet: true
 
   - name: Report the installed revision
     ansible.builtin.debug:
