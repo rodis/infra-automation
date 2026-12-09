@@ -173,13 +173,21 @@
 
   # --- network ---------------------------------------------------------------------------------
 
+  # `ansible.builtin.command` rather than `community.general.ufw`, and that is not a style
+  # preference: this repo uses ONLY builtin modules — 112 `command` tasks and not one
+  # `community.*` anywhere — and the pinned execution environment carries no community.general,
+  # so the collection version failed at runtime on the first launch (job 7916). Adding a
+  # collection dependency for one task would make every job in this project pay a galaxy
+  # install.
+  #
+  # ufw is idempotent on its own: a rule that already exists prints "Skipping adding existing
+  # rule" and changes nothing, which is what `changed_when` reads.
   - name: Allow the webhook port from the reconciler only
-    community.general.ufw:
-      rule: allow
-      port: "{{ hermes_webhook_port }}"
-      proto: tcp
-      from_ip: "{{ item }}"
+    ansible.builtin.command:
+      cmd: ufw allow from {{ item }} to any port {{ hermes_webhook_port }} proto tcp
     loop: "{{ hermes_webhook_allow_from }}"
+    register: hermes_ufw
+    changed_when: "'Skipping' not in hermes_ufw.stdout"
     when: hermes_webhook_enabled | bool
 
   # --- prove it is actually up -----------------------------------------------------------------
