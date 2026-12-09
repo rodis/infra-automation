@@ -3,6 +3,12 @@
 Installs [Hermes Agent](https://github.com/NousResearch/hermes-agent) as a system service: the
 conversational agent that sits between the owner and the `aware-reconciler` process tier.
 
+**On trial (owner, 2026-12-09.)** This exists to find out whether Hermes can be that agent at all,
+and the question that decides it is whether a conversation can hand a *structured outcome* back to
+the reconciler — see "The open question" below. Until that is answered, the AWX job template and
+inventory names are deliberately left open: settling a taxonomy for a tool that may not survive the
+trial is work spent twice.
+
 The architecture it belongs to is ADR 0012's amendment *a conversation is a channel, not a stage
 kind*. In short: the reconciler is a batch tier that records facts and holds no in-flight state,
 a conversation is interactive, and the two cannot run at the same cadence. So the agent holds the
@@ -85,6 +91,21 @@ and the internet.
 **TLS is not handled here** (owner, 2026-12-09: "TLS later"). The webhook is plain HTTP carrying an
 HMAC signature — integrity, not confidentiality. Until a reverse-proxy verb exists, treat the
 payloads as readable in transit and keep the allow-list tight.
+
+## The open question
+
+The reconciler is a batch tier: it does not want a return value, it `await`s a *recorded fact*. So
+the intended contract is that a conversation ends with the agent calling an **MCP tool** that
+records its outcome, which the reconciler finds on its next pass. That dissolves the one gap in
+Hermes's documented surface — a webhook caller gets a delivery status, never a structured result.
+
+**It is also inferred rather than documented.** Upstream documents MCP tools and documents
+webhooks; it does not document "an agent run triggered by a webhook reliably calls a write tool and
+the caller learns about it out of band". If that does not hold, the three-party shape collapses and
+the reconciler goes back to posting directly — losing the context that was the whole point.
+
+Test it before building anything on top of it. The rest of the integration is ordinary work; this
+one is load-bearing and unproven.
 
 ## Not configured yet
 
