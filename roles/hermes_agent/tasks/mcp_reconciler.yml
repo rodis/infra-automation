@@ -98,6 +98,28 @@
     group: "{{ hermes_group }}"
     mode: "0750"
 
+# CONVERGE ON THE VERSION, NOT ON EXISTENCE. Job 7977 failed here with "Using Python 3.12.3
+# environment at: /opt/hermes/mcp/venv": job 7975 had already built a venv with the system
+# python before failing, and a `creates:` guard on `bin/python` then skipped the rebuild
+# forever. `creates:` asks "is there something here", and the thing that was wrong WAS the
+# interpreter. So read the version and replace the environment when it does not match.
+- name: Read the virtualenv's Python version
+  ansible.builtin.command:
+    cmd: >-
+      {{ hermes_mcp_reconciler_venv }}/bin/python -c
+      'import sys; print("%d.%d" % sys.version_info[:2])'
+  become: true
+  become_user: "{{ hermes_user }}"
+  register: hermes_mcp_venv_python
+  changed_when: false
+  failed_when: false
+
+- name: Discard a virtualenv on the wrong Python
+  ansible.builtin.file:
+    path: "{{ hermes_mcp_reconciler_venv }}"
+    state: absent
+  when: (hermes_mcp_venv_python.stdout | default('') | trim) != hermes_mcp_python
+
 # uv writes its managed interpreters and cache under HOME; point both inside the service user's
 # home so nothing lands root-owned in a directory the gateway later cannot read.
 - name: Create the virtualenv on a pinned Python
@@ -112,6 +134,18 @@
     HOME: "{{ hermes_home }}"
     UV_CACHE_DIR: "{{ hermes_mcp_reconciler_root }}/.uv-cache"
     UV_PYTHON_INSTALL_DIR: "{{ hermes_mcp_reconciler_root }}/.uv-python"
+  register: hermes_mcp_venv_built
+
+- name: Refuse a virtualenv that is still on the wrong Python
+  ansible.builtin.command:
+    cmd: >-
+      {{ hermes_mcp_reconciler_venv }}/bin/python -c
+      'import sys; print("%d.%d" % sys.version_info[:2])'
+  become: true
+  become_user: "{{ hermes_user }}"
+  register: hermes_mcp_venv_check
+  changed_when: false
+  failed_when: (hermes_mcp_venv_check.stdout | trim) != hermes_mcp_python
 
 # A normal install, not editable. `DEFAULT_PROCESSES_DIR` resolves relative to the module's own
 # file, so an editable install would happen to work and a normal one would not — a difference
@@ -139,7 +173,10 @@
   # NOT just "the checkout moved". Job 7975 cloned successfully and then failed on the install,
   # so the next run would find the checkout unchanged, skip, and leave nothing to launch — the
   # failure would move from the install task to the probe and look like a different bug.
-  when: hermes_mcp_checkout is changed or not hermes_mcp_entrypoint.stat.exists
+  when: >-
+    hermes_mcp_checkout is changed
+    or hermes_mcp_venv_built is changed
+    or not hermes_mcp_entrypoint.stat.exists
   notify: Restart hermes gateway
 
 # The DSN goes HERE, 0600, and not into `hermes mcp add --env`: that flag exists, and what it
