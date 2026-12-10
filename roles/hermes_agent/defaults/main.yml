@@ -206,6 +206,25 @@ hermes_mcp_reconciler_ref: main
 hermes_mcp_reconciler_root: "{{ hermes_home }}/mcp"
 hermes_mcp_reconciler_checkout: "{{ hermes_mcp_reconciler_root }}/aware-reconciler"
 hermes_mcp_reconciler_venv: "{{ hermes_mcp_reconciler_root }}/venv"
+hermes_mcp_reconciler_uv: "{{ hermes_mcp_reconciler_root }}/uv"
+
+# PYTHON 3.13, pinned, because this host has 3.12.3 and the package floor is `>=3.13` — a floor
+# that matches production (`FROM python:3.13-slim`). Relaxing it would put the agent's reader on
+# a Python that nothing tests, for a tool that reads money-adjacent state.
+#
+# uv rather than the deadsnakes PPA. A PPA makes apt trust a third party for EVERY package it
+# offers, on the host that holds the Anthropic key; this is one binary, verified by checksum,
+# touching no system package at all. It is also already this project's toolchain locally, so it
+# is new on the host rather than new to the estate.
+#
+# PINNED AND CHECKSUMMED, unlike the Hermes installer above — that one is piped from the network
+# because upstream supports no other method, which was accepted knowingly. Here there is a
+# choice, so it is taken: bump both values together, never one.
+hermes_uv_version: "0.13.13"
+hermes_uv_sha256: "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9"
+hermes_uv_url: >-
+  https://github.com/astral-sh/uv/releases/download/{{ hermes_uv_version }}/uv-x86_64-unknown-linux-gnu.tar.gz
+hermes_mcp_python: "3.13"
 hermes_mcp_reconciler_env: "{{ hermes_mcp_reconciler_root }}/reconciler.env"
 hermes_mcp_reconciler_launcher: "{{ hermes_mcp_reconciler_root }}/reconciler-mcp"
 

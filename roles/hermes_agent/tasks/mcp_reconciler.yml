@@ -38,15 +38,6 @@
   no_log: true
   run_once: true
 
-- name: Install the tooling the checkout needs
-  ansible.builtin.apt:
-    name:
-      - python3-venv
-      - python3-pip
-    state: present
-    update_cache: true
-    cache_valid_time: 3600
-
 - name: Create the MCP root
   ansible.builtin.file:
     path: "{{ hermes_mcp_reconciler_root }}"
@@ -71,19 +62,84 @@
   register: hermes_mcp_checkout
   notify: Restart hermes gateway
 
+# --- a Python the package will actually accept ----------------------------------------------
+#
+# Job 7975 failed here: "Package 'reconciler' requires a different Python: 3.12.3 not in
+# '>=3.13'". Ubuntu 24.04 ships 3.12 and the floor matches production's `python:3.13-slim`, so
+# the fix is to bring a 3.13 rather than to lower the floor. See the defaults for why uv and not
+# a PPA.
+- name: Fetch uv
+  ansible.builtin.get_url:
+    url: "{{ hermes_uv_url }}"
+    dest: "{{ hermes_mcp_reconciler_root }}/uv.tar.gz"
+    checksum: "sha256:{{ hermes_uv_sha256 }}"
+    owner: "{{ hermes_user }}"
+    group: "{{ hermes_group }}"
+    mode: "0640"
+  register: hermes_uv_download
+
+- name: Unpack uv
+  ansible.builtin.unarchive:
+    src: "{{ hermes_mcp_reconciler_root }}/uv.tar.gz"
+    dest: "{{ hermes_mcp_reconciler_root }}"
+    remote_src: true
+    owner: "{{ hermes_user }}"
+    group: "{{ hermes_group }}"
+    # The tarball holds `uv-x86_64-unknown-linux-gnu/uv`; take the binary and drop the wrapper
+    # directory, so the path in defaults does not encode the release's layout.
+    extra_opts: ["--strip-components=1", "--wildcards", "*/uv"]
+    creates: "{{ hermes_mcp_reconciler_root }}/uv"
+  when: hermes_uv_download is succeeded
+
+- name: Make uv runnable by the service user
+  ansible.builtin.file:
+    path: "{{ hermes_mcp_reconciler_uv }}"
+    owner: "{{ hermes_user }}"
+    group: "{{ hermes_group }}"
+    mode: "0750"
+
+# uv writes its managed interpreters and cache under HOME; point both inside the service user's
+# home so nothing lands root-owned in a directory the gateway later cannot read.
+- name: Create the virtualenv on a pinned Python
+  ansible.builtin.command:
+    cmd: >-
+      {{ hermes_mcp_reconciler_uv }} venv --python {{ hermes_mcp_python }}
+      {{ hermes_mcp_reconciler_venv }}
+    creates: "{{ hermes_mcp_reconciler_venv }}/bin/python"
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+    UV_CACHE_DIR: "{{ hermes_mcp_reconciler_root }}/.uv-cache"
+    UV_PYTHON_INSTALL_DIR: "{{ hermes_mcp_reconciler_root }}/.uv-python"
+
 # A normal install, not editable. `DEFAULT_PROCESSES_DIR` resolves relative to the module's own
 # file, so an editable install would happen to work and a normal one would not — a difference
 # nobody would remember. `RECONCILER_PROCESSES_DIR` is set explicitly below instead, so the
 # install mode stops mattering.
-- name: Install it into its own virtualenv
-  ansible.builtin.pip:
-    name: "{{ hermes_mcp_reconciler_checkout }}"
-    virtualenv: "{{ hermes_mcp_reconciler_venv }}"
-    virtualenv_command: /usr/bin/python3 -m venv
-    state: forcereinstall
+- name: Look for the installed entry point
+  ansible.builtin.stat:
+    path: "{{ hermes_mcp_reconciler_venv }}/bin/reconciler-mcp"
+  register: hermes_mcp_entrypoint
+
+- name: Install the reconciler into it
+  ansible.builtin.command:
+    cmd: >-
+      {{ hermes_mcp_reconciler_uv }} pip install --reinstall
+      --python {{ hermes_mcp_reconciler_venv }}/bin/python
+      {{ hermes_mcp_reconciler_checkout }}
   become: true
   become_user: "{{ hermes_user }}"
-  when: hermes_mcp_checkout is changed
+  environment:
+    HOME: "{{ hermes_home }}"
+    UV_CACHE_DIR: "{{ hermes_mcp_reconciler_root }}/.uv-cache"
+    UV_PYTHON_INSTALL_DIR: "{{ hermes_mcp_reconciler_root }}/.uv-python"
+  register: hermes_mcp_install
+  changed_when: "'Installed' in (hermes_mcp_install.stdout + hermes_mcp_install.stderr)"
+  # NOT just "the checkout moved". Job 7975 cloned successfully and then failed on the install,
+  # so the next run would find the checkout unchanged, skip, and leave nothing to launch — the
+  # failure would move from the install task to the probe and look like a different bug.
+  when: hermes_mcp_checkout is changed or not hermes_mcp_entrypoint.stat.exists
   notify: Restart hermes gateway
 
 # The DSN goes HERE, 0600, and not into `hermes mcp add --env`: that flag exists, and what it
