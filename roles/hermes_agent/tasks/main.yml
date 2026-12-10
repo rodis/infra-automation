@@ -398,6 +398,12 @@
     ansible.builtin.include_tasks: mcp_reconciler.yml
     when: hermes_mcp_reconciler_enabled | bool
 
+  - name: Register the reconciler's webhook routes
+    ansible.builtin.include_tasks: webhook_routes.yml
+    when:
+      - hermes_webhook_routes_enabled | bool
+      - hermes_telegram_enabled | bool
+
   # --- record what actually landed ---------------------------------------------------------
 
   # Upstream publishes no version pin, so the deployed version cannot be an INPUT. It can still

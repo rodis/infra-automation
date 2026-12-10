@@ -235,3 +235,25 @@ hermes_mcp_reconciler_launcher: "{{ hermes_mcp_reconciler_root }}/reconciler-mcp
 # on a MySQL username, which is why it is not `rods_reconciler_ro`.
 hermes_mcp_reconciler_expect_user: rods_recon_ro
 hermes_mcp_reconciler_dsn: "{{ lookup('env', 'RECONCILER_MYSQL_DSN') }}"
+
+# --- the routes the RECONCILER posts to ----------------------------------------------------
+#
+# The MCP reader above is how the agent LOOKS at a process; these are how a process REACHES the
+# agent. The reconciler sends a fact — a cycle key and an event name — and never prose, so the
+# prompt here is what turns that into something a person reads. Edited in git rather than on the
+# host, which is most of why the route is declared instead of typed once.
+#
+# The prompt tells the agent to READ before it speaks. That is not politeness: the body carries
+# no figures on purpose, so an agent that answered from the payload alone would have nothing to
+# say, and one that answered from memory would do what the fit-test fixture did — sound right and
+# be a day out of date.
+hermes_webhook_routes_enabled: false
+hermes_webhook_routes:
+  - name: invoice-closed
+    description: The reconciler reports that an invoice cycle finished.
+    prompt: >-
+      The reconciler reports {event} for cycle {cycle_key} of process {process}.
+      Call get_cycle_state for that cycle_key and read what is actually recorded, then tell the
+      owner plainly that the invoice is finished: the period it covered, the total, and when the
+      payment completed. Use only figures from the tool. Do not invent anything, and do not ask
+      the owner to confirm anything — this is a notification, not a question.

@@ -1,0 +1,93 @@
+---
+# The routes the RECONCILER posts to. The reader (`mcp_reconciler.yml`) is how the agent looks at
+# a process; this is how a process reaches the agent — ADR 0012's second amendment in both
+# directions.
+#
+# Declared here rather than typed on the host once, for the reason every other verb in this repo
+# exists: a route created by hand is invisible to review, absent from a rebuild, and gone the
+# first time somebody reinstalls. `hermes webhook subscribe` has no --force, so this converges by
+# reading what is registered first.
+#
+# NO --secret: upstream falls back to WEBHOOK_SECRET from `.env`, which this role already writes
+# from the AWX credential. One secret, one place, and the reconciler is given the same value.
+
+- name: Refuse a route with nowhere to deliver
+  ansible.builtin.assert:
+    that:
+      - hermes_telegram_home_channel | length > 0
+      - hermes_telegram_home_channel_thread_id | length > 0
+    fail_msg: >-
+      A webhook route needs a delivery target, and the home channel's chat and thread are how it
+      reaches the process's own topic. Without the thread the message lands in the group's
+      General topic — a different session, which is the one thing the per-topic layout exists to
+      prevent.
+    quiet: true
+  run_once: true
+
+- name: Read the registered webhook routes
+  ansible.builtin.command:
+    cmd: "timeout 60 {{ hermes_cli }} webhook list"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  register: hermes_routes_now
+  changed_when: false
+  failed_when: false
+
+# `subscribe` both creates and updates, so this runs whenever the route is absent — and the
+# `--prompt` is passed every time, which is what lets the wording be edited in git rather than
+# on the box.
+- name: Subscribe the route
+  ansible.builtin.command:
+    cmd: >-
+      timeout 60 {{ hermes_cli }} webhook subscribe {{ item.name | quote }}
+      --description {{ item.description | quote }}
+      --prompt {{ item.prompt | quote }}
+      --signature generic
+      --deliver {{ ('telegram:' ~ hermes_telegram_home_channel ~ ':'
+                    ~ hermes_telegram_home_channel_thread_id) | quote }}
+    stdin: "y"
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  loop: "{{ hermes_webhook_routes }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: hermes_route_subscribe
+  changed_when: true
+  notify: Restart hermes gateway
+
+# A route that exists but delivers nowhere useful is the failure this catches: `webhook list`
+# names its target, so the check is cheap and the alternative is finding out when a completed
+# invoice announces itself into the wrong topic.
+- name: Read the routes back
+  ansible.builtin.command:
+    cmd: "timeout 60 {{ hermes_cli }} webhook list"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  register: hermes_routes_after
+  changed_when: false
+
+- name: Refuse a route that did not register
+  ansible.builtin.assert:
+    that: item.name in (hermes_routes_after.stdout | default(''))
+    fail_msg: >-
+      Route {{ item.name }} is not in `hermes webhook list` after subscribing.
+      {{ (hermes_routes_after.stdout | default(''))[:400] }}
+    quiet: true
+  loop: "{{ hermes_webhook_routes }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Report the routes
+  ansible.builtin.debug:
+    msg: >-
+      webhook routes: {{ hermes_webhook_routes | map(attribute='name') | join(', ') }}
+      -> telegram {{ hermes_telegram_home_channel }} thread
+      {{ hermes_telegram_home_channel_thread_id }}

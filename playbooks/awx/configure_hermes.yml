@@ -412,6 +412,9 @@
           hermes_telegram_home_channel: "{{ hermes_telegram_home_channel }}"
           hermes_telegram_home_channel_thread_id: "{{ hermes_telegram_home_channel_thread_id }}"
           hermes_telegram_home_channel_name: "{{ hermes_telegram_home_channel_name }}"
+          # The routes the reconciler posts to. Tied to Telegram being on, because a route
+          # with no delivery target is a webhook that accepts a fact and tells nobody.
+          hermes_webhook_routes_enabled: "{{ hermes_telegram_enabled | bool }}"
           hermes_mcp_reconciler_enabled: "{{ hermes_mcp_reconciler_enabled | bool }}"
           hermes_mcp_reconciler_ref: "{{ hermes_mcp_reconciler_ref }}"
         become_enabled: true
