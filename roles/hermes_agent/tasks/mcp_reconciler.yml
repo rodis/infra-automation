@@ -208,7 +208,8 @@
 # it does not already name this launcher.
 - name: Read the current MCP registration
   ansible.builtin.command:
-    cmd: "{{ hermes_cli }} mcp get {{ hermes_mcp_reconciler_name | quote }}"
+    cmd: "timeout 60 {{ hermes_cli }} mcp get {{ hermes_mcp_reconciler_name | quote }}"
+    stdin: ""
   become: true
   become_user: "{{ hermes_user }}"
   environment:
@@ -217,9 +218,20 @@
   changed_when: false
   failed_when: false
 
+# EVERY hermes CLI call below is fed stdin and bounded by `timeout`, and that is not belt and
+# braces — it is the THIRD time this has bitten. `gateway install` hung job 7922 for 19 minutes
+# on one second of CPU, and `mcp remove` hung job 7979 the same way: 8m33s elapsed, 00:00:00 of
+# CPU, waiting on a confirmation nobody could type. Unlike `gateway install` there is no
+# `--yes` to pass (`mcp remove --help` takes a name and nothing else), so the answer is to
+# answer it.
+#
+# `timeout` as well as stdin, because a future prompt that asks something else would consume the
+# "y" and wait for the next line. A hang reads exactly like slow work until somebody inspects
+# the process state; a non-zero exit after 60s reads like a failure, which it is.
 - name: Drop a registration that points somewhere else
   ansible.builtin.command:
-    cmd: "{{ hermes_cli }} mcp remove {{ hermes_mcp_reconciler_name | quote }}"
+    cmd: "timeout 60 {{ hermes_cli }} mcp remove {{ hermes_mcp_reconciler_name | quote }}"
+    stdin: "y"
   become: true
   become_user: "{{ hermes_user }}"
   environment:
@@ -232,8 +244,9 @@
 - name: Register the reader
   ansible.builtin.command:
     cmd: >-
-      {{ hermes_cli }} mcp add {{ hermes_mcp_reconciler_name | quote }}
+      timeout 60 {{ hermes_cli }} mcp add {{ hermes_mcp_reconciler_name | quote }}
       -- {{ hermes_mcp_reconciler_launcher | quote }}
+    stdin: "y"
   become: true
   become_user: "{{ hermes_user }}"
   environment:
@@ -250,7 +263,8 @@
 # one that otherwise surfaces as the agent telling the owner "read failed" mid-conversation.
 - name: Probe the reader
   ansible.builtin.command:
-    cmd: "{{ hermes_cli }} mcp get {{ hermes_mcp_reconciler_name | quote }} --probe"
+    cmd: "timeout 120 {{ hermes_cli }} mcp get {{ hermes_mcp_reconciler_name | quote }} --probe"
+    stdin: ""
   become: true
   become_user: "{{ hermes_user }}"
   environment:
