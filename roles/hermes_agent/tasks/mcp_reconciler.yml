@@ -1,0 +1,188 @@
+---
+# The reconciler's READ tool — the agent's eyes on a running process.
+#
+# WHY IT IS IN THIS ROLE and not one of its own: it is registered with `hermes mcp add`, runs as
+# the hermes user, lives under the hermes home and is reached only by this agent. A separate role
+# would need its own playbook, its own job template and its own copy of this role's user/home/CLI
+# paths — duplication for one optional feature whose coupling to Hermes is real.
+#
+# WHAT IT REPLACES: `/opt/hermes/fit/server.py`, the fit test's hand-written server whose state was
+# a Python dict. It answered fluently and went stale the same day — still reporting
+# `waiting_on: invoice_approved` after the owner had approved. Registered under the SAME name
+# (`reconciler`) so the agent's habits carry over, and the converge below removes the old command
+# rather than leaving two servers claiming the name.
+
+- name: Refuse an MCP reader with no database credential
+  ansible.builtin.assert:
+    that: hermes_mcp_reconciler_dsn | length > 0
+    fail_msg: >-
+      RECONCILER_MYSQL_DSN is not set. It comes from the AWX credential on the job template.
+      Without it the server starts, fails its first read and reports "read failed" to the owner
+      in conversation — which reads as the process being broken rather than the tool being
+      unconfigured.
+    quiet: true
+  no_log: true
+  run_once: true
+
+- name: Refuse a DSN that is not read-only by name
+  ansible.builtin.assert:
+    that: hermes_mcp_reconciler_dsn is search('//' ~ hermes_mcp_reconciler_expect_user ~ ':')
+    fail_msg: >-
+      The DSN does not name `{{ hermes_mcp_reconciler_expect_user }}`. The whole architecture
+      rests on the agent being a counterparty rather than a second writer: the server imports
+      only `MysqlMilestones` and a test parses its AST to keep it so, but that is a property of a
+      file an edit can undo. A read-only database user is a property of the credential, which an
+      edit in that repo cannot touch. Set `hermes_mcp_reconciler_expect_user` deliberately if the
+      account is genuinely renamed.
+    quiet: true
+  no_log: true
+  run_once: true
+
+- name: Install the tooling the checkout needs
+  ansible.builtin.apt:
+    name:
+      - python3-venv
+      - python3-pip
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Create the MCP root
+  ansible.builtin.file:
+    path: "{{ hermes_mcp_reconciler_root }}"
+    state: directory
+    owner: "{{ hermes_user }}"
+    group: "{{ hermes_group }}"
+    mode: "0750"
+
+# ONE checkout serves three purposes, which is why this is a git clone rather than a pip install
+# from the URL: the code, `processes/*.yml` (the definitions the reader walks to derive what a
+# cycle is waiting on) and `deploy/kustomize/base/reconciler/mysql-ca.pem` (required — the DSN
+# layer refuses a CA-less connection rather than falling back to silently plaintext).
+- name: Check out the reconciler
+  ansible.builtin.git:
+    repo: "{{ hermes_mcp_reconciler_repo }}"
+    dest: "{{ hermes_mcp_reconciler_checkout }}"
+    version: "{{ hermes_mcp_reconciler_ref }}"
+    depth: 1
+    force: true
+  become: true
+  become_user: "{{ hermes_user }}"
+  register: hermes_mcp_checkout
+  notify: Restart hermes gateway
+
+# A normal install, not editable. `DEFAULT_PROCESSES_DIR` resolves relative to the module's own
+# file, so an editable install would happen to work and a normal one would not — a difference
+# nobody would remember. `RECONCILER_PROCESSES_DIR` is set explicitly below instead, so the
+# install mode stops mattering.
+- name: Install it into its own virtualenv
+  ansible.builtin.pip:
+    name: "{{ hermes_mcp_reconciler_checkout }}"
+    virtualenv: "{{ hermes_mcp_reconciler_venv }}"
+    virtualenv_command: /usr/bin/python3 -m venv
+    state: forcereinstall
+  become: true
+  become_user: "{{ hermes_user }}"
+  when: hermes_mcp_checkout is changed
+  notify: Restart hermes gateway
+
+# The DSN goes HERE, 0600, and not into `hermes mcp add --env`: that flag exists, and what it
+# writes lands in config.yaml, which this role keeps for settings precisely because it is not a
+# secrets file. Same split as `.env`, same reason.
+- name: Write the reader's environment
+  ansible.builtin.template:
+    src: mcp_reconciler.env.j2
+    dest: "{{ hermes_mcp_reconciler_env }}"
+    owner: "{{ hermes_user }}"
+    group: "{{ hermes_group }}"
+    mode: "0600"
+  no_log: true
+  notify: Restart hermes gateway
+
+- name: Install the launcher
+  ansible.builtin.template:
+    src: mcp_reconciler.sh.j2
+    dest: "{{ hermes_mcp_reconciler_launcher }}"
+    owner: "{{ hermes_user }}"
+    group: "{{ hermes_group }}"
+    mode: "0750"
+  notify: Restart hermes gateway
+
+# --- registration, converged rather than assumed ------------------------------------------
+#
+# `hermes mcp add` has no --force, and a name already taken by the fit server would otherwise
+# silently keep pointing at the fixture. So: read what is registered, and re-register only when
+# it does not already name this launcher.
+- name: Read the current MCP registration
+  ansible.builtin.command:
+    cmd: "{{ hermes_cli }} mcp get {{ hermes_mcp_reconciler_name | quote }}"
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  register: hermes_mcp_registered
+  changed_when: false
+  failed_when: false
+
+- name: Drop a registration that points somewhere else
+  ansible.builtin.command:
+    cmd: "{{ hermes_cli }} mcp remove {{ hermes_mcp_reconciler_name | quote }}"
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  when:
+    - hermes_mcp_registered.rc == 0
+    - hermes_mcp_reconciler_launcher not in (hermes_mcp_registered.stdout | default(''))
+  notify: Restart hermes gateway
+
+- name: Register the reader
+  ansible.builtin.command:
+    cmd: >-
+      {{ hermes_cli }} mcp add {{ hermes_mcp_reconciler_name | quote }}
+      -- {{ hermes_mcp_reconciler_launcher | quote }}
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  when: >-
+    hermes_mcp_registered.rc != 0
+    or hermes_mcp_reconciler_launcher not in (hermes_mcp_registered.stdout | default(''))
+  notify: Restart hermes gateway
+
+# --- prove it answers ----------------------------------------------------------------------
+#
+# Registration proves only that a line was written. This drives the real binary end to end: it
+# connects to MySQL, loads the definitions and lists its tools. The failure this catches is the
+# one that otherwise surfaces as the agent telling the owner "read failed" mid-conversation.
+- name: Probe the reader
+  ansible.builtin.command:
+    cmd: "{{ hermes_cli }} mcp get {{ hermes_mcp_reconciler_name | quote }} --probe"
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  register: hermes_mcp_probe
+  changed_when: false
+  failed_when: false
+
+- name: Refuse a reader that does not answer
+  ansible.builtin.assert:
+    that:
+      - hermes_mcp_probe.rc == 0
+      - "'get_cycle' in (hermes_mcp_probe.stdout | default(''))"
+    fail_msg: >-
+      The MCP reader did not list its tools.
+      {{ (hermes_mcp_probe.stdout | default(''))[:400] }}
+      {{ (hermes_mcp_probe.stderr | default(''))[:400] }}
+      Usual causes: the database refuses this host (MySQL 1130 — DreamHost's allowable-hosts list
+      is managed in the panel, there is no API for it), bad credentials, or a `processes/`
+      directory the checkout does not have.
+    quiet: true
+
+- name: Report the reader
+  ansible.builtin.debug:
+    msg: >-
+      MCP server "{{ hermes_mcp_reconciler_name }}" -> {{ hermes_mcp_reconciler_launcher }}
+      (aware-reconciler {{ hermes_mcp_checkout.after | default('unknown') }},
+      ref {{ hermes_mcp_reconciler_ref }}) — tools answered.

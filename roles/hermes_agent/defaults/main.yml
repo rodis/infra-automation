@@ -184,3 +184,35 @@ hermes_telegram_home_channel_name: ""
 hermes_telegram_group_allowed_chats: []
 
 hermes_telegram_bot_token: "{{ lookup('env', 'HERMES_TELEGRAM_BOT_TOKEN') }}"
+
+# --- THE RECONCILER'S READ TOOL ------------------------------------------------------------
+#
+# The agent's eyes on a running process. Without it the agent can hold a conversation and cannot
+# answer a single question about one — which is what the fit test's fixture pretended to do, and
+# why it was replaced: it answered "waiting_on: invoice_approved" fluently for a day after the
+# owner had approved.
+#
+# Registered under the same name the fixture used, so the agent's habits carry over.
+hermes_mcp_reconciler_enabled: false
+hermes_mcp_reconciler_name: reconciler
+
+# The reader ships in the repo whose schema it reads — same artifact, so there is no repo
+# crossing to drift. `main` rather than a sha: this is our own code and tracking it is the point,
+# but the ref is a variable precisely so a bad day can pin it, and the role records the resolved
+# commit the way it records Hermes's own revision.
+hermes_mcp_reconciler_repo: https://github.com/rodis/aware-reconciler.git
+hermes_mcp_reconciler_ref: main
+
+hermes_mcp_reconciler_root: "{{ hermes_home }}/mcp"
+hermes_mcp_reconciler_checkout: "{{ hermes_mcp_reconciler_root }}/aware-reconciler"
+hermes_mcp_reconciler_venv: "{{ hermes_mcp_reconciler_root }}/venv"
+hermes_mcp_reconciler_env: "{{ hermes_mcp_reconciler_root }}/reconciler.env"
+hermes_mcp_reconciler_launcher: "{{ hermes_mcp_reconciler_root }}/reconciler-mcp"
+
+# The role ASSERTS the DSN names this account. ADR 0012's second amendment makes the agent a
+# counterparty, not a second writer; the server enforces that in code (it imports only
+# `MysqlMilestones`, and a test parses its AST), but code is editable and a credential is not.
+# `rods_recon_ro` is SELECT-only on `rods_reconciler` — and 16 characters is DreamHost's limit
+# on a MySQL username, which is why it is not `rods_reconciler_ro`.
+hermes_mcp_reconciler_expect_user: rods_recon_ro
+hermes_mcp_reconciler_dsn: "{{ lookup('env', 'RECONCILER_MYSQL_DSN') }}"

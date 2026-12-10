@@ -388,6 +388,16 @@
       quiet: true
     when: hermes_telegram_enabled | bool
 
+  # --- the agent's eyes ----------------------------------------------------------------------
+  #
+  # LAST, deliberately. Everything above leaves a gateway that is up, reachable and talking to
+  # the owner. If the reader cannot connect to the database this fails loudly — but it fails
+  # with Telegram already working, so the owner can be told about it rather than discovering a
+  # silent agent.
+  - name: Install the reconciler MCP reader
+    ansible.builtin.include_tasks: mcp_reconciler.yml
+    when: hermes_mcp_reconciler_enabled | bool
+
   # --- record what actually landed ---------------------------------------------------------
 
   # Upstream publishes no version pin, so the deployed version cannot be an INPUT. It can still

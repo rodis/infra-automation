@@ -55,6 +55,8 @@
     hermes_model_credential_name: "Hermes Agent model key"
     hermes_telegram_credential_type_name: "Hermes Telegram"
     hermes_telegram_credential_name: "Hermes Agent Telegram bot"
+    hermes_db_credential_type_name: "Reconciler Database"
+    hermes_db_credential_name: "Reconciler read-only DSN"
     hermes_template_name: "General: Hermes: Install"
     hermes_organization: Default
 
@@ -111,6 +113,17 @@
     hermes_telegram_group_allowed_chats: >-
       {{ lookup('env', 'HERMES_TELEGRAM_GROUP_ALLOWED_CHATS') | trim | regex_findall('-?[0-9]+') }}
 
+    # --- the agent's eyes on a running process ----------------------------------------------
+    #
+    # Registered only when a DSN is present, the same staged shape as the model and Telegram
+    # credentials: without it the agent still talks, and simply cannot answer a question about a
+    # process. That is a worse agent, not a broken one, so it must not block the install.
+    hermes_mcp_reconciler_enabled: "{{ (hermes_mcp_reconciler_dsn | default('', true)) | length > 0 }}"
+
+    # Our own code, so tracking the branch is the point — but it is a variable so a bad day can
+    # pin a sha, and the role records the commit it actually checked out.
+    hermes_mcp_reconciler_ref: main
+
     # Where the agent opens a conversation rather than answering one. A TRIPLE, because upstream
     # reads `TELEGRAM_HOME_CHANNEL` plus `_THREAD_ID` and `_NAME`: without the thread id an
     # unprompted message lands in the group's General topic rather than the process's own topic,
@@ -127,6 +140,7 @@
     hermes_anthropic_api_key: "{{ lookup('env', 'HERMES_ANTHROPIC_API_KEY') }}"
     hermes_webhook_secret: "{{ lookup('env', 'HERMES_WEBHOOK_SECRET') }}"
     hermes_telegram_bot_token: "{{ lookup('env', 'HERMES_TELEGRAM_BOT_TOKEN') }}"
+    hermes_mcp_reconciler_dsn: "{{ lookup('env', 'RECONCILER_MYSQL_DSN') }}"
 
   tasks:
     # Fail before creating half the objects. A partial run leaves AWX holding an inventory and a
@@ -333,6 +347,43 @@
       no_log: true
       when: hermes_telegram_enabled | bool
 
+    # A FOURTH type. The pattern is now established and the reason is the same every time: these
+    # four secrets have different lifetimes and different blast radii. This one is the narrowest
+    # — a SELECT-only database user — and it is the one whose separateness is load-bearing, since
+    # the architecture's central claim is that the agent cannot write process state.
+    - name: Credential type for the reconciler database
+      awx.awx.credential_type:
+        name: "{{ hermes_db_credential_type_name }}"
+        kind: cloud
+        description: >-
+          Read-only MySQL DSN for the reconciler's MCP reader, injected as an env var. Must name
+          a SELECT-only user: the server enforces read-only in code, but code is editable and a
+          credential is not.
+        inputs:
+          fields:
+            - id: hermes_mcp_reconciler_dsn
+              type: string
+              label: Read-only MySQL DSN
+              secret: true
+          required:
+            - hermes_mcp_reconciler_dsn
+        injectors:
+          env:
+            RECONCILER_MYSQL_DSN: "{{ '{{ hermes_mcp_reconciler_dsn }}' }}"
+        state: present
+      when: hermes_mcp_reconciler_enabled | bool
+
+    - name: Credential holding the reconciler DSN
+      awx.awx.credential:
+        name: "{{ hermes_db_credential_name }}"
+        organization: "{{ hermes_organization }}"
+        credential_type: "{{ hermes_db_credential_type_name }}"
+        inputs:
+          hermes_mcp_reconciler_dsn: "{{ hermes_mcp_reconciler_dsn }}"
+        state: present
+      no_log: true
+      when: hermes_mcp_reconciler_enabled | bool
+
     # --- the template -------------------------------------------------------------------------
 
     # Inventory is BOUND here rather than prompted. Almost every template in this AWX has
@@ -349,7 +400,8 @@
         playbook: "{{ hermes_playbook }}"
         credentials: "{{ [hermes_machine_credential_name, hermes_webhook_credential_name]
                           + ([] if (hermes_staged_install | bool) else [hermes_model_credential_name])
-                          + ([hermes_telegram_credential_name] if (hermes_telegram_enabled | bool) else []) }}"
+                          + ([hermes_telegram_credential_name] if (hermes_telegram_enabled | bool) else [])
+                          + ([hermes_db_credential_name] if (hermes_mcp_reconciler_enabled | bool) else []) }}"
         extra_vars:
           hermes_hosts: "{{ hermes_host_group }}"
           hermes_webhook_allow_from: "{{ hermes_webhook_allow_from }}"
@@ -360,6 +412,8 @@
           hermes_telegram_home_channel: "{{ hermes_telegram_home_channel }}"
           hermes_telegram_home_channel_thread_id: "{{ hermes_telegram_home_channel_thread_id }}"
           hermes_telegram_home_channel_name: "{{ hermes_telegram_home_channel_name }}"
+          hermes_mcp_reconciler_enabled: "{{ hermes_mcp_reconciler_enabled | bool }}"
+          hermes_mcp_reconciler_ref: "{{ hermes_mcp_reconciler_ref }}"
         become_enabled: true
         ask_variables_on_launch: true    # so an upgrade run can pass -e hermes_update=true
         state: present
@@ -379,3 +433,7 @@
                if hermes_telegram_home_channel | length > 0 else ', replies only (no home channel)'))
              if (hermes_telegram_enabled | bool)
              else 'Telegram OFF: no HERMES_TELEGRAM_BOT_TOKEN, so the owner cannot reach the agent.' }}
+          {{ ('Reconciler reader ON at ref ' ~ hermes_mcp_reconciler_ref)
+             if (hermes_mcp_reconciler_enabled | bool)
+             else 'Reconciler reader OFF: no RECONCILER_MYSQL_DSN, so the agent can talk but cannot
+                   answer anything about a process.' }}

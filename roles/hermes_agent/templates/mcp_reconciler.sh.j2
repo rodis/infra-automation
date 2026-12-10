@@ -1,0 +1,15 @@
+#!/bin/sh
+{{ ansible_managed | comment }}
+# Launcher for the reconciler MCP reader.
+#
+# It exists so the DSN can live in a 0600 file instead of in config.yaml: `hermes mcp add` takes
+# `--env KEY=VALUE`, and what that writes is not a secrets file. One indirection buys the same
+# split this role already keeps between `.env` and `config.yaml`.
+#
+# `exec` so the gateway's child IS the server: no shell left holding the pipe, and a kill reaches
+# the process that owns the stdio the MCP protocol runs over.
+set -eu
+set -a
+. {{ hermes_mcp_reconciler_env }}
+set +a
+exec {{ hermes_mcp_reconciler_venv }}/bin/reconciler-mcp "$@"

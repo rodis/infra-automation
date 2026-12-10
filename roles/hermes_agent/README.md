@@ -232,6 +232,58 @@ only that a topic name could be auto-renamed. If that happens, the lever is the 
 `platforms.telegram.extra.disable_topic_auto_rename`, deliberately not set today because the
 rename path it guards is documented for DM topics and ours is a group topic.
 
+## The reconciler's read tool
+
+Without it the agent holds a conversation and cannot answer one question about a process. The fit
+test faked this with a hand-written server whose state was a Python dict — it answered fluently
+and went stale the same day, still reporting `waiting_on: invoice_approved` a day after the owner
+had approved. **A confident wrong answer is worse than an error**, which is why the real one
+exists and why this role replaces the fixture under the same name (`reconciler`), converging the
+registration rather than leaving two servers claiming it.
+
+**One git checkout serves three purposes**, which is why this clones rather than pip-installing
+from a URL: the code, `processes/*.yml` (the definitions the reader walks to derive what a cycle
+is waiting on) and `deploy/kustomize/base/reconciler/mysql-ca.pem` — required, because
+`adapters.mysql_dsn` refuses a CA-less connection rather than falling back to silently plaintext.
+
+**The DSN is in a 0600 file, not in `config.yaml`.** `hermes mcp add` does take
+`--env KEY=VALUE`, and what it writes lands in `config.yaml`, which this role keeps for settings
+precisely because it is not a secrets file. One launcher script buys the same split `.env`
+already keeps.
+
+**`RECONCILER_PROCESSES_DIR` is set explicitly** even though the package has a default, because
+that default resolves relative to the module's own file — so an editable install happens to work
+and a normal one does not. A difference that works by accident and breaks silently is worth one
+line to remove.
+
+### Read-only is a property of the credential, not of the code
+
+ADR 0012's second amendment makes the agent a counterparty, never a second writer. The server
+imports only `MysqlMilestones`, and a test in that repo parses its AST to keep it so — but that
+is a property of a file an edit can undo. The DSN naming a SELECT-only user is a property the
+agent cannot touch, so **the role asserts the DSN names `hermes_mcp_reconciler_expect_user`** and
+refuses to install otherwise.
+
+The account is `rods_recon_ro`, and the name is not a style choice: **DreamHost caps a MySQL
+username at 16 characters**, and `rods_reconciler` already spends 15.
+
+### MySQL users here cannot be automated, and that is settled
+
+`prod-mysql.rods.me` is `sql20384.dreamhostps.com`, a DreamHost-**managed** MySQL VPS: no root,
+no global `CREATE USER`. And DreamHost's public API now offers only the `dns-*` commands —
+account, domain, mail, **database and users were all removed** (see the task
+`dns-api-access`, which records this with its source). The `mysql-add_user` /
+`mysql-add_hostname` commands that older third-party wrappers advertise no longer exist.
+
+So **creating a MySQL user, or editing its allowable hosts, is a panel action**. There is no verb
+to write, and a playbook claiming to do it would pass syntax check and fail on first run. Record
+the procedure, do not automate it.
+
+One thing that is *not* a blocker, recorded because it was briefly mistaken for one: **vm2592 can
+already reach the database.** Its reverse DNS is `vm2592.dreamhost.com`, which matches DreamHost's
+default allowable-host pattern `%.dreamhost.com`. A laptop refused with MySQL 1130 proves nothing
+about the server — probe from the host that matters.
+
 ### The identifiers are not in this repo
 
 `rodis/infra-automation` is **public**. The Telegram user id resolves to a named personal account
