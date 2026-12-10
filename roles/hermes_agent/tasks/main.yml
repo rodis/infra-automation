@@ -42,6 +42,32 @@
     run_once: true
     when: hermes_webhook_enabled | bool
 
+  - name: Refuse Telegram with no bot token
+    ansible.builtin.assert:
+      that: hermes_telegram_bot_token | length > 0
+      fail_msg: >-
+        HERMES_TELEGRAM_BOT_TOKEN is not set. It comes from the AWX credential on the job
+        template. Telegram is activated by the token's PRESENCE in .env, so an empty one does not
+        fail loudly — it writes `TELEGRAM_BOT_TOKEN=` and the platform simply never appears,
+        leaving a gateway that looks installed and cannot be spoken to.
+      quiet: true
+    no_log: true
+    run_once: true
+    when: hermes_telegram_enabled | bool
+
+  - name: Refuse a Telegram bot anyone can talk to
+    ansible.builtin.assert:
+      that: hermes_telegram_allowed_users | length > 0
+      fail_msg: >-
+        hermes_telegram_allowed_users is empty. A bot username is public, so without an
+        allow-list the only thing between a stranger's DM and an agent holding an Anthropic key
+        and MCP write tools is upstream's pairing flow — a pending request someone approves by
+        reflex. Name the owner's numeric Telegram user id explicitly, the same way
+        hermes_webhook_allow_from names the reconciler.
+      quiet: true
+    run_once: true
+    when: hermes_telegram_enabled | bool
+
   # --- the host ------------------------------------------------------------------------------
 
   # The installer needs git/curl/tar/sha256sum, and on glibc Linux it installs libatomic1 itself
@@ -330,6 +356,37 @@
     retries: 30
     delay: 5
     when: hermes_webhook_enabled | bool
+
+  # A token in .env proves nothing: Telegram connects by long-polling Telegram's API, so a typo'd
+  # or revoked token produces a gateway that is healthy on /health, green in systemd, and deaf.
+  # This is the same reflex as the webhook health check above — the gateway publishes per-platform
+  # state in gateway_state.json, re-stamped every 60s, so ask it rather than assume.
+  - name: Wait for Telegram to connect
+    ansible.builtin.command:
+      cmd: cat {{ (hermes_data_dir ~ '/gateway_state.json') | quote }}
+    become_user: "{{ hermes_user }}"
+    register: hermes_gw_state
+    changed_when: false
+    until: >-
+      ((hermes_gw_state.stdout | default('{}') | from_json).platforms
+        | default({})).get('telegram', {}).get('state', '') == 'connected'
+    retries: 24
+    delay: 5
+    failed_when: false
+    when: hermes_telegram_enabled | bool
+
+  - name: Refuse a Telegram platform that never connected
+    ansible.builtin.assert:
+      that: >-
+        ((hermes_gw_state.stdout | default('{}') | from_json).platforms
+          | default({})).get('telegram', {}).get('state', '') == 'connected'
+      fail_msg: >-
+        Telegram never reached `connected` in {{ hermes_data_dir }}/gateway_state.json. Upstream
+        records why in that entry's error_message/error_code. The usual causes are a bad or
+        revoked bot token and egress to api.telegram.org being blocked. The gateway is otherwise
+        up, which is exactly why this has to be checked rather than inferred.
+      quiet: true
+    when: hermes_telegram_enabled | bool
 
   # --- record what actually landed ---------------------------------------------------------
 

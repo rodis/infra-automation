@@ -133,7 +133,54 @@ hermes_webhook_secret: "{{ lookup('env', 'HERMES_WEBHOOK_SECRET') }}"
 # not come up, that is a real answer, not a broken run.
 hermes_allow_no_model: false
 
-# TELEGRAM is NOT configured yet (owner, 2026-12-09: "we'll connect to Telegram later"). The bot
-# credential is blocked on the task `unattended-build-notifications`. The gateway runs headless
-# without it; this flag exists so turning it on later is a variable rather than a rewrite.
+# TELEGRAM — the owner's side of the conversation. The webhook above is how the RECONCILER
+# reaches the agent; this is how the OWNER does.
+#
+# ACTIVATION IS THE TOKEN'S PRESENCE, not a config key. Upstream's
+# `plugins/platforms/telegram/gateway_env.py` declares
+# `ENV_ENABLE_CREDENTIALS = ("TELEGRAM_BOT_TOKEN",)`, and the adapter registers with
+# `required_env=["TELEGRAM_BOT_TOKEN"]`. So this role writes the token into `.env` and writes
+# NOTHING into config.yaml for Telegram.
+#
+# That restraint is deliberate and expensive to re-learn: the role once managed a flat `model`
+# key that `config get` echoed back happily and that Hermes never read (see the MODEL block
+# above). `platforms.telegram.*` keys do exist in the source, but the ones that are definitely
+# read are the env vars, verified by reading the plugin rather than the docs. Adding a config key
+# on the strength of a grep is how that bug happened the first time.
 hermes_telegram_enabled: false
+
+# Telegram numeric USER ids allowed to talk to this agent. Env var `TELEGRAM_ALLOWED_USERS`.
+#
+# NO DEFAULT ON PURPOSE, and the role refuses to enable Telegram with this empty. A bot username
+# is public and guessable: anything that can DM the bot reaches an agent holding an Anthropic key
+# and MCP write tools into the invoice process. The webhook has `hermes_webhook_allow_from` for
+# exactly this reason; this is the same control on the other door.
+#
+# It also SUPPRESSES PAIRING — upstream's AUTHZ map sets `allowlist_suppresses_pairing: True`.
+# Without an allow-list, authorization happens through `hermes pairing`, where a stranger's DM
+# creates a pending request someone might approve by reflex. An explicit list has no such flow.
+hermes_telegram_allowed_users: []
+
+# Where the agent sends a message nobody asked for — the reconciler's "a human is needed" nudge.
+# Env var `TELEGRAM_HOME_CHANNEL`. Empty means replies only: the agent answers where it is
+# spoken to and never opens a conversation, which is wrong for this architecture but is the
+# safe default to ship with.
+#
+# A numeric chat id. For a DM it is the owner's own user id; for a forum group it is the group's
+# (negative) id, with the topic named separately below.
+hermes_telegram_home_channel: ""
+
+# The home channel is a TRIPLE, not a value: `env_home_channel` in upstream's `platform_env.py`
+# reads `TELEGRAM_HOME_CHANNEL` plus `_THREAD_ID` and `_NAME`. Without the thread id an unprompted
+# message lands in the group's General topic instead of the process's own, which defeats the
+# point of running one topic per process.
+hermes_telegram_home_channel_thread_id: ""
+hermes_telegram_home_channel_name: ""
+
+# Group chats the agent may be used from at all, env var `TELEGRAM_GROUP_ALLOWED_CHATS`. Empty
+# means DMs only. Leave it empty unless the conversation genuinely belongs in a group: an invoice
+# conversation carries the day rate, the total and the client, and a group topic shows all of
+# that to everyone in the group.
+hermes_telegram_group_allowed_chats: []
+
+hermes_telegram_bot_token: "{{ lookup('env', 'HERMES_TELEGRAM_BOT_TOKEN') }}"

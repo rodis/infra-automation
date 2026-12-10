@@ -124,6 +124,7 @@ Spacelift context variables:
 | :-- | :-- |
 | `HERMES_ANTHROPIC_API_KEY` | model credential; asserted non-empty |
 | `HERMES_WEBHOOK_SECRET` | fallback secret for webhook routes; asserted ≥32 chars |
+| `HERMES_TELEGRAM_BOT_TOKEN` | Telegram bot token; asserted non-empty when Telegram is on |
 
 Nothing secret is in this repo. `.env` is written `0600` under `no_log`.
 
@@ -152,8 +153,98 @@ the reconciler goes back to posting directly — losing the context that was the
 Test it before building anything on top of it. The rest of the integration is ordinary work; this
 one is load-bearing and unproven.
 
-## Not configured yet
+## Telegram
 
-Telegram. The bot credential is blocked on the task `unattended-build-notifications`; the gateway
-runs headless until it clears. `hermes_telegram_enabled` exists so turning it on is a variable
-rather than a rewrite.
+The webhook is how the **reconciler** reaches the agent. Telegram is how the **owner** does. Both
+doors, both with an explicit allow-list.
+
+**Activation is the token's presence, and nothing else.** Upstream's
+`plugins/platforms/telegram/gateway_env.py` declares
+`ENV_ENABLE_CREDENTIALS = ("TELEGRAM_BOT_TOKEN",)`, and the adapter registers with
+`required_env=["TELEGRAM_BOT_TOKEN"]`. So the role writes the token into `.env` and writes
+**nothing** into `config.yaml` for Telegram. That restraint is deliberate: this role previously
+managed a flat `model` key that `config get` echoed back and Hermes never read (see *The role does
+not write `config.yaml`*), and `platforms.telegram.*` keys exist in the source without being the
+ones the adapter consults. A key added on the strength of a grep is how that bug happened once
+already.
+
+| variable | env var | role |
+| :-- | :-- | :-- |
+| `hermes_telegram_allowed_users` | `TELEGRAM_ALLOWED_USERS` | numeric user ids; **asserted non-empty** |
+| `hermes_telegram_home_channel` | `TELEGRAM_HOME_CHANNEL` | where an *unprompted* message goes; empty = replies only |
+| `hermes_telegram_group_allowed_chats` | `TELEGRAM_GROUP_ALLOWED_CHATS` | group chats allowed at all; empty = DMs only |
+
+These three are not secrets and live in `.env` anyway, because that is where upstream reads them
+(`telegram_live_gates.py` → `platform_gate_env`). Where a value is read beats where it tidily
+belongs.
+
+**The allow-list is the whole authorization model.** Upstream's `AUTHZ` map sets
+`allowlist_suppresses_pairing: True`, so naming users explicitly removes the `hermes pairing`
+flow — in which a stranger's DM becomes a pending request somebody approves by reflex. A bot
+username is public and guessable, and what is behind this one is an agent holding an Anthropic key
+and MCP write tools into the invoice process. Hence the assert, the same reflex as
+`hermes_webhook_allow_from`.
+
+**Group chats default to off.** An invoice conversation carries the day rate, the total and the
+client name; a group topic shows all of it to everyone in the group. Turning it on is a decision,
+not a default.
+
+### One topic per process
+
+The owner's layout (2026-12-10): **a topic per process, not a chat per process**. Processes run for
+days — invoice 12 sat between `approval_requested` and `data_approved` for a week — so a single
+flat conversation interleaves replies belonging to different processes with no way to tell them
+apart.
+
+**It works because a topic is a session, and that is verified, not assumed.**
+`gateway/session.py:build_session_key` composes
+`<ns>:<platform>:<chat_type>[:<chat_id>][:<thread_id>][:<user>]` — **`thread_id` is in the key** —
+so each forum topic gets its own session, its own history and its own busy guard. Without that,
+topics would be visual tidiness over one shared context, which is the opposite of the point.
+
+Telegram supports this two ways and Hermes handles both: forum topics in a **group**
+(`is_forum: true`), and topics inside a **private chat** with the bot (Bot API: "for forum
+supergroups *and private chats of bots with forum topic mode enabled*"). We use a group, because
+the owner already had one whose only two members are them and the bot.
+
+**Enabling topics on the bot has a trap.** The BotFather UI toggle (Bot Settings → Threads
+Settings → Threaded Mode, plus leaving "Disallow users to create new threads" off) did **not**
+propagate to the Bot API — `getMe` kept reporting `has_topics_enabled: false`, which is
+[hermes-agent #115019](https://github.com/NousResearch/hermes-agent/issues/115019). The fix is to
+set the flags through the API instead:
+
+```
+POST /bot<token>/setMySettings
+{"has_topics_enabled": true, "allows_users_to_create_topics": true}
+```
+
+Check with `getMe`, not with the UI. In a group the bot must also be an **administrator** — it was
+already, with `can_manage_topics` — otherwise Telegram privacy mode (`can_read_all_group_messages:
+false`) silently withholds any message that does not mention it, which reads as the agent ignoring
+you.
+
+**What we do NOT configure, and why.** Upstream has `platforms.telegram.extra.group_topics`
+(and `dm_topics`) to *declare* topics, which pins their names against session-title auto-rename and
+allows per-topic skill binding. The role does not set it: `hermes config set` takes a scalar
+`key value` pair and cannot write a structured list, and this role must not hand-write
+`config.yaml`. Isolation does not depend on it — that comes from the session key — so the cost is
+only that a topic name could be auto-renamed. If that happens, the lever is the scalar
+`platforms.telegram.extra.disable_topic_auto_rename`, deliberately not set today because the
+rename path it guards is documented for DM topics and ours is a group topic.
+
+### The identifiers are not in this repo
+
+`rodis/infra-automation` is **public**. The Telegram user id resolves to a named personal account
+and the chat id identifies a private group, so unlike the host address and the k8s node IPs — which
+are infrastructure and stay — those are personal data and are passed from the environment into the
+AWX job template's extra_vars. They live in the `agent-ops` item beside the bot token, which is
+what the task `unattended-build-notifications` specified all along.
+
+### It is checked, not assumed
+
+A token in `.env` proves nothing — Telegram connects by long-polling, so a typo'd or revoked token
+yields a gateway that is green in systemd, `ok` on `/health`, and deaf. The role waits for
+`platforms.telegram.state == "connected"` in `~/.hermes/gateway_state.json` (re-stamped every 60s)
+and fails with upstream's own `error_message` if it never arrives. Same reflex as the webhook
+health check, and the same reason: this estate has a scar from liveness that checked the wrong
+thing.

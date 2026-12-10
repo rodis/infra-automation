@@ -53,6 +53,8 @@
     hermes_webhook_credential_name: "Hermes Agent webhook secret"
     hermes_model_credential_type_name: "Hermes Model"
     hermes_model_credential_name: "Hermes Agent model key"
+    hermes_telegram_credential_type_name: "Hermes Telegram"
+    hermes_telegram_credential_name: "Hermes Agent Telegram bot"
     hermes_template_name: "General: Hermes: Install"
     hermes_organization: Default
 
@@ -80,6 +82,43 @@
       - 208.113.133.205   # k8s-north-node-1
       - 208.113.130.204   # k8s-north-node-2
 
+    # --- Telegram: the OWNER's side of the conversation -------------------------------------
+    #
+    # Registered only when HERMES_TELEGRAM_BOT_TOKEN is present, the same shape as the staged
+    # model credential: no token, no credential, and the template still installs a gateway that
+    # the reconciler can reach over the webhook and the owner cannot reach at all.
+    hermes_telegram_enabled: "{{ (hermes_telegram_bot_token | default('', true)) | length > 0 }}"
+
+    # THESE COME FROM THE ENVIRONMENT, NOT FROM THIS FILE, AND THAT IS NOT THE USUAL REASON.
+    # They are not secrets — a Telegram user id grants nothing, and a group chat id does not let
+    # anyone join. **This repository is public.** A Telegram user id resolves to a named personal
+    # account and a group chat id identifies a private conversation, so committing them here
+    # would publish the owner's identity and the address of their private group to anyone reading
+    # the repo. The host address and the k8s node IPs above are infrastructure and stay; these
+    # are personal data and do not.
+    #
+    # They live in the `agent-ops` item beside the bot token and arrive through
+    # `infra-objectives/agent/run.sh`, exactly as the task `unattended-build-notifications`
+    # specified ("fields `token`, `chat_id` and `thread_id`"). From here they go into the job
+    # template's extra_vars, which is private to AWX.
+    #
+    # `regex_findall` rather than `split`: it tolerates spaces, a trailing comma and an empty
+    # string in one expression, and an empty result is exactly the "not configured" the asserts
+    # below are looking for.
+    hermes_telegram_allowed_users: >-
+      {{ lookup('env', 'HERMES_TELEGRAM_ALLOWED_USERS') | trim | regex_findall('-?[0-9]+') }}
+
+    hermes_telegram_group_allowed_chats: >-
+      {{ lookup('env', 'HERMES_TELEGRAM_GROUP_ALLOWED_CHATS') | trim | regex_findall('-?[0-9]+') }}
+
+    # Where the agent opens a conversation rather than answering one. A TRIPLE, because upstream
+    # reads `TELEGRAM_HOME_CHANNEL` plus `_THREAD_ID` and `_NAME`: without the thread id an
+    # unprompted message lands in the group's General topic rather than the process's own topic,
+    # which is the whole point of the one-topic-per-process layout (owner, 2026-12-10).
+    hermes_telegram_home_channel: "{{ lookup('env', 'HERMES_TELEGRAM_HOME_CHANNEL') | trim }}"
+    hermes_telegram_home_channel_thread_id: "{{ lookup('env', 'HERMES_TELEGRAM_HOME_THREAD_ID') | trim }}"
+    hermes_telegram_home_channel_name: "{{ lookup('env', 'HERMES_TELEGRAM_HOME_NAME') | trim }}"
+
     # --- secrets, from the environment (op run / AWX), never from this file ---
     # Staged: register everything the install needs EXCEPT the model credential.
     hermes_staged_install: "{{ (hermes_anthropic_api_key | default('', true)) | length == 0 }}"
@@ -87,6 +126,7 @@
     hermes_vm_ssh_key: "{{ lookup('env', 'HERMES_VM_SSH_KEY') }}"
     hermes_anthropic_api_key: "{{ lookup('env', 'HERMES_ANTHROPIC_API_KEY') }}"
     hermes_webhook_secret: "{{ lookup('env', 'HERMES_WEBHOOK_SECRET') }}"
+    hermes_telegram_bot_token: "{{ lookup('env', 'HERMES_TELEGRAM_BOT_TOKEN') }}"
 
   tasks:
     # Fail before creating half the objects. A partial run leaves AWX holding an inventory and a
@@ -127,6 +167,19 @@
           only way to end up with a weak endpoint that actually runs).
         quiet: true
       no_log: true
+
+    # The role asserts this too, on the host. Asserting it HERE as well is not duplication: this
+    # play writes the template's extra_vars, so a token registered beside an empty allow-list
+    # would sit in AWX looking launchable and fail only when somebody launches it.
+    - name: Refuse to register Telegram with no allow-list
+      ansible.builtin.assert:
+        that: hermes_telegram_allowed_users | length > 0
+        fail_msg: >-
+          HERMES_TELEGRAM_BOT_TOKEN is set but hermes_telegram_allowed_users is empty. A bot
+          username is public; without an allow-list the only gate is upstream's pairing flow.
+          Pass -e 'hermes_telegram_allowed_users=[<numeric id>]'.
+        quiet: true
+      when: hermes_telegram_enabled | bool
 
     # --- inventory and host ---------------------------------------------------------------
 
@@ -242,6 +295,44 @@
       no_log: true
       when: not (hermes_staged_install | bool)
 
+    # A THIRD credential type, not a field on an existing one. The webhook secret and the model
+    # key are already separate because a staged install needs one without the other; this is the
+    # same lesson a third time (job 7918: one credential carrying two secrets meant a staged
+    # install silently dropped the webhook secret). A bot token is also revocable on its own —
+    # @BotFather can reissue it without touching the Anthropic key or the HMAC secret.
+    - name: Credential type for the Telegram bot token
+      awx.awx.credential_type:
+        name: "{{ hermes_telegram_credential_type_name }}"
+        kind: cloud
+        description: >-
+          Telegram bot token for the Hermes agent, injected as an env var. Its presence in the
+          agent's .env is what activates the platform, so this credential is the on/off switch
+          for the owner's side of the conversation.
+        inputs:
+          fields:
+            - id: hermes_telegram_bot_token
+              type: string
+              label: Telegram bot token
+              secret: true
+          required:
+            - hermes_telegram_bot_token
+        injectors:
+          env:
+            HERMES_TELEGRAM_BOT_TOKEN: "{{ '{{ hermes_telegram_bot_token }}' }}"
+        state: present
+      when: hermes_telegram_enabled | bool
+
+    - name: Credential holding the Telegram bot token
+      awx.awx.credential:
+        name: "{{ hermes_telegram_credential_name }}"
+        organization: "{{ hermes_organization }}"
+        credential_type: "{{ hermes_telegram_credential_type_name }}"
+        inputs:
+          hermes_telegram_bot_token: "{{ hermes_telegram_bot_token }}"
+        state: present
+      no_log: true
+      when: hermes_telegram_enabled | bool
+
     # --- the template -------------------------------------------------------------------------
 
     # Inventory is BOUND here rather than prompted. Almost every template in this AWX has
@@ -257,11 +348,18 @@
         project: "{{ hermes_project_name }}"
         playbook: "{{ hermes_playbook }}"
         credentials: "{{ [hermes_machine_credential_name, hermes_webhook_credential_name]
-                          + ([] if (hermes_staged_install | bool) else [hermes_model_credential_name]) }}"
+                          + ([] if (hermes_staged_install | bool) else [hermes_model_credential_name])
+                          + ([hermes_telegram_credential_name] if (hermes_telegram_enabled | bool) else []) }}"
         extra_vars:
           hermes_hosts: "{{ hermes_host_group }}"
           hermes_webhook_allow_from: "{{ hermes_webhook_allow_from }}"
           hermes_allow_no_model: "{{ hermes_staged_install | bool }}"
+          hermes_telegram_enabled: "{{ hermes_telegram_enabled | bool }}"
+          hermes_telegram_allowed_users: "{{ hermes_telegram_allowed_users }}"
+          hermes_telegram_group_allowed_chats: "{{ hermes_telegram_group_allowed_chats }}"
+          hermes_telegram_home_channel: "{{ hermes_telegram_home_channel }}"
+          hermes_telegram_home_channel_thread_id: "{{ hermes_telegram_home_channel_thread_id }}"
+          hermes_telegram_home_channel_name: "{{ hermes_telegram_home_channel_name }}"
         become_enabled: true
         ask_variables_on_launch: true    # so an upgrade run can pass -e hermes_update=true
         state: present
@@ -276,3 +374,8 @@
           {{ 'STAGED: no model credential, so the gateway will install but answer nothing. Re-run
               this with HERMES_ANTHROPIC_API_KEY set to attach it.'
              if (hermes_staged_install | bool) else '' }}
+          {{ ('Telegram ON for user id(s) ' ~ (hermes_telegram_allowed_users | join(', ')) ~
+              (', home channel ' ~ hermes_telegram_home_channel
+               if hermes_telegram_home_channel | length > 0 else ', replies only (no home channel)'))
+             if (hermes_telegram_enabled | bool)
+             else 'Telegram OFF: no HERMES_TELEGRAM_BOT_TOKEN, so the owner cannot reach the agent.' }}
