@@ -10,17 +10,37 @@
 #
 # NO --secret: upstream falls back to WEBHOOK_SECRET from `.env`, which this role already writes
 # from the AWX credential. One secret, one place, and the reconciler is given the same value.
+#
+# DELIVERY LANDS IN THE GROUP'S *GENERAL* TOPIC, NOT THE PROCESS'S OWN ONE.
+#
+# That is upstream's limit, not a choice, and it is worth writing down because it contradicts the
+# per-topic layout the rest of this role builds. Measured against the deployed source on
+# 2026-12-10:
+#
+#   * `hermes webhook subscribe --help` offers `--deliver` and `--deliver-chat-id` and NO thread
+#     flag. The first attempt passed `telegram:<chat>:<thread>` as one target and was refused:
+#     "Unknown delivery target ... pass its chat ID separately with --deliver-chat-id."
+#   * The runtime CAN address a topic — `gateway/platforms/webhook.py` reads
+#     `extra.get("message_thread_id") or extra.get("thread_id")` and hands it to `adapter.send`.
+#     But the only writer of `deliver_extra` is `route["deliver_extra"] = {"chat_id": ...}`, in
+#     the CLI (`hermes_cli/webhook.py`), the web API (`web_routers/ops.py`) and the MCP tool
+#     (`tools/mcp/events.py`) alike. Nothing upstream can set the thread.
+#   * The home-channel fallback does not rescue it either: `HomeChannel` carries a `thread_id`,
+#     and the webhook delivery path takes `home.chat_id` and drops it.
+#
+# So the one message that closes a process arrives outside that process's topic. The owner chose
+# this over writing `message_thread_id` into `~/.hermes/webhook_subscriptions.json` behind the
+# CLI's back (2026-12-10) — a file whose schema upstream owns and which also holds the route's
+# HMAC secret. Tracked in the task vault as `hermes-webhook-topic-delivery`; the fix is a
+# `--deliver-thread-id` flag upstream, and this block is where it lands when it exists.
 
 - name: Refuse a route with nowhere to deliver
   ansible.builtin.assert:
-    that:
-      - hermes_telegram_home_channel | length > 0
-      - hermes_telegram_home_channel_thread_id | length > 0
+    that: hermes_telegram_home_channel | length > 0
     fail_msg: >-
-      A webhook route needs a delivery target, and the home channel's chat and thread are how it
-      reaches the process's own topic. Without the thread the message lands in the group's
-      General topic — a different session, which is the one thing the per-topic layout exists to
-      prevent.
+      A webhook route needs a delivery target, and the home channel is how it reaches the owner.
+      Without a chat id the gateway falls back to the home channel anyway, so an empty value here
+      means the route was declared before Telegram was configured.
     quiet: true
   run_once: true
 
@@ -46,8 +66,8 @@
       --description {{ item.description | quote }}
       --prompt {{ item.prompt | quote }}
       --signature generic
-      --deliver {{ ('telegram:' ~ hermes_telegram_home_channel ~ ':'
-                    ~ hermes_telegram_home_channel_thread_id) | quote }}
+      --deliver telegram
+      --deliver-chat-id {{ hermes_telegram_home_channel | quote }}
     stdin: "y"
   become: true
   become_user: "{{ hermes_user }}"
@@ -62,7 +82,7 @@
 
 # A route that exists but delivers nowhere useful is the failure this catches: `webhook list`
 # names its target, so the check is cheap and the alternative is finding out when a completed
-# invoice announces itself into the wrong topic.
+# invoice announces itself into a log file nobody reads.
 - name: Read the routes back
   ansible.builtin.command:
     cmd: "timeout 60 {{ hermes_cli }} webhook list"
@@ -85,9 +105,22 @@
   loop_control:
     label: "{{ item.name }}"
 
+# A route whose target did not take falls back to `Deliver: log` — the agent still runs and the
+# owner still hears nothing, which is the silent failure trip-wire 7 forbids. Asserted on the
+# positive: at least one route delivers to Telegram. Not a per-route check, because the fit-test
+# route `invoice-review` is still registered and still delivers to log by design.
+- name: Refuse a run where nothing delivers to Telegram
+  ansible.builtin.assert:
+    that: "'Deliver: telegram' in (hermes_routes_after.stdout | default(''))"
+    fail_msg: >-
+      No route delivers to Telegram after subscribing, so a completed process would announce
+      itself into a log file nobody reads.
+      {{ (hermes_routes_after.stdout | default(''))[:400] }}
+    quiet: true
+
 - name: Report the routes
   ansible.builtin.debug:
     msg: >-
       webhook routes: {{ hermes_webhook_routes | map(attribute='name') | join(', ') }}
-      -> telegram {{ hermes_telegram_home_channel }} thread
-      {{ hermes_telegram_home_channel_thread_id }}
+      -> telegram {{ hermes_telegram_home_channel }} (GENERAL topic — upstream cannot address
+      thread {{ hermes_telegram_home_channel_thread_id }}; see the header of this file)

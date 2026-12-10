@@ -232,6 +232,18 @@ only that a topic name could be auto-renamed. If that happens, the lever is the 
 `platforms.telegram.extra.disable_topic_auto_rename`, deliberately not set today because the
 rename path it guards is documented for DM topics and ours is a group topic.
 
+**The isolation is inbound only, and the outbound half does not exist upstream.** A message the
+owner sends in a topic gets that topic's session, because `thread_id` is in the session key. A
+message *Hermes* sends through a webhook route cannot be aimed at a topic at all: measured against
+the deployed source on 2026-12-10, `hermes webhook subscribe` has `--deliver` and
+`--deliver-chat-id` and no thread flag, and the only writer of `deliver_extra` anywhere — CLI, web
+API, MCP tool — is `{"chat_id": ...}`. The runtime would honour `message_thread_id` if something
+set it, and the home-channel fallback carries a `thread_id` the delivery path drops. So the
+reconciler's `invoice-closed` announcement lands in the group's **General** topic, outside the
+process it is about. Accepted by the owner (2026-12-10) over hand-editing
+`~/.hermes/webhook_subscriptions.json`, which upstream owns and which also holds the route's HMAC
+secret. Task vault: `hermes-webhook-topic-delivery`.
+
 ## The reconciler's read tool
 
 Without it the agent holds a conversation and cannot answer one question about a process. The fit
