@@ -98,6 +98,13 @@ Job 7924 installed the service correctly and then died on `Could not find the re
 hermes-gateway`, which aborted the play before the firewall and health-check tasks ran. The role
 discovers the name and asserts it found one; nothing assumes it.
 
+**And the logs are not in journald.** `journalctl -u hermes-gateway-<hash>` carries the unit's
+lifecycle and almost nothing else; the gateway writes its own files under
+`/opt/hermes/.hermes/logs/` (`hermes_data_dir`) — `gateway.log` (requests, routes, delivery), `agent.log` (model
+calls and tool executions, which is where an MCP read shows up) and `errors.log`. Measured
+2026-12-11 while confirming a webhook delivery: the run was invisible to journalctl and fully
+recorded in those two files.
+
 ## The webapp, not the dashboard
 
 `hermes dashboard` is **deprecated** — upstream says so in its own UI. Its replacement is the

@@ -12,10 +12,17 @@
 
 hermes_user: hermes
 hermes_group: hermes
-# The service user's HOME. HERMES_HOME is deliberately NOT set: Hermes derives the systemd unit
-# name from the home, and only the default `~/.hermes` yields the clean `hermes-gateway`. Any
-# other home gets `hermes-gateway-<hash>`, which makes every journalctl line in every runbook
-# host-specific for no gain.
+# The service user's HOME. HERMES_HOME is deliberately NOT set.
+#
+# The comment here used to say that leaving it unset buys the clean `hermes-gateway` unit name.
+# It does not, and the README has said so since job 7924 died on exactly that assumption: Hermes
+# names the unit after the home, and only a literal `~/.hermes` counts as default, which a service
+# user with `HOME=/opt/hermes` is not. The unit on this host is `hermes-gateway-6d260b40`, the
+# role discovers it rather than assuming it, and the two notes disagreeing is the thing being
+# fixed — a claim contradicted elsewhere in the same role has stopped being checkable.
+#
+# What leaving HERMES_HOME unset actually buys is one home, so the data dir, the checkout, the
+# `.env` and the subscriptions store are all under it and nothing has to be told where to look.
 hermes_home: /opt/hermes
 hermes_data_dir: "{{ hermes_home }}/.hermes"
 # The installer's own git checkout, which is where the deployed REVISION can be read from.
