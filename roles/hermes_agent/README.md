@@ -123,7 +123,7 @@ Spacelift context variables:
 | variable | what |
 | :-- | :-- |
 | `HERMES_ANTHROPIC_API_KEY` | model credential; asserted non-empty |
-| `HERMES_WEBHOOK_SECRET` | fallback secret for webhook routes; asserted ≥32 chars |
+| `HERMES_WEBHOOK_SECRET` | the secret every webhook route is pinned to, and the gateway's fallback; asserted ≥32 chars. Not just a fallback: `subscribe` generates a per-route secret when `--secret` is omitted, and the verifier prefers it |
 | `HERMES_TELEGRAM_BOT_TOKEN` | Telegram bot token; asserted non-empty when Telegram is on |
 
 Nothing secret is in this repo. `.env` is written `0600` under `no_log`.

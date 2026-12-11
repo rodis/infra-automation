@@ -8,8 +8,20 @@
 # first time somebody reinstalls. `hermes webhook subscribe` has no --force, so this converges by
 # reading what is registered first.
 #
-# NO --secret: upstream falls back to WEBHOOK_SECRET from `.env`, which this role already writes
-# from the AWX credential. One secret, one place, and the reconciler is given the same value.
+# --secret IS PASSED, and the first version of this file was wrong to omit it. `subscribe --help`
+# says "auto-generated if omitted", and that is what happened: the route came up with its own
+# 43-character secret while the reconciler signed with the 64-character one from `agent-ops`. The
+# verifier reads `route.get("secret", self._global_secret)` — the route's own value wins and the
+# `.env` fallback is only reached when the route has none — so every notification would have been
+# refused, and a refused notification is indistinguishable from a process that never finished.
+#
+# So the secret is pinned to the same value the role writes into `.env` and the owner put in
+# Doppler as AGENT_WEBHOOK_SECRET. One secret, one place, stated rather than hoped for.
+#
+# It is passed through the ENVIRONMENT rather than interpolated into the command, so what AWX
+# records is the literal `"$HERMES_ROUTE_SECRET"`. `no_log` would also have hidden it, and would
+# have hidden the failure text with it — which is exactly what made job 8003's predecessor hard
+# to read. A silent mutation with loud verification is the better trade.
 #
 # DELIVERY LANDS IN THE GROUP'S *GENERAL* TOPIC, NOT THE PROCESS'S OWN ONE.
 #
@@ -60,12 +72,13 @@
 # `--prompt` is passed every time, which is what lets the wording be edited in git rather than
 # on the box.
 - name: Subscribe the route
-  ansible.builtin.command:
+  ansible.builtin.shell:
     cmd: >-
       timeout 60 {{ hermes_cli }} webhook subscribe {{ item.name | quote }}
       --description {{ item.description | quote }}
       --prompt {{ item.prompt | quote }}
       --signature generic
+      --secret "$HERMES_ROUTE_SECRET"
       --deliver telegram
       --deliver-chat-id {{ hermes_telegram_home_channel | quote }}
     stdin: "y"
@@ -73,6 +86,7 @@
   become_user: "{{ hermes_user }}"
   environment:
     HOME: "{{ hermes_home }}"
+    HERMES_ROUTE_SECRET: "{{ hermes_webhook_secret }}"
   loop: "{{ hermes_webhook_routes }}"
   loop_control:
     label: "{{ item.name }}"
@@ -104,6 +118,41 @@
   loop: "{{ hermes_webhook_routes }}"
   loop_control:
     label: "{{ item.name }}"
+
+# The secret is the half `webhook list` does not show, and getting it wrong is silent in the worst
+# way: the gateway answers 401, the reconciler raises, and the owner simply never hears that an
+# invoice closed. So it is read back and compared, printing a verdict and never a value.
+- name: Read back the secret every route is pinned to
+  ansible.builtin.shell:
+    cmd: |
+      python3 -c '
+      import json, os, pathlib
+      store = pathlib.Path(os.environ["HERMES_STORE"])
+      subs = json.loads(store.read_text())
+      routes = subs.get("routes", subs)
+      want = os.environ["HERMES_ROUTE_SECRET"]
+      names = [n for n in os.environ["HERMES_ROUTE_NAMES"].split(",") if n]
+      bad = [n for n in names if (routes.get(n) or {}).get("secret") != want]
+      print("MISMATCH " + " ".join(bad) if bad else "OK")
+      '
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+    HERMES_STORE: "{{ hermes_data_dir }}/webhook_subscriptions.json"
+    HERMES_ROUTE_SECRET: "{{ hermes_webhook_secret }}"
+    HERMES_ROUTE_NAMES: "{{ hermes_webhook_routes | map(attribute='name') | join(',') }}"
+  register: hermes_route_secret_check
+  changed_when: false
+
+- name: Refuse a route signed with anything but the shared secret
+  ansible.builtin.assert:
+    that: hermes_route_secret_check.stdout.strip() == "OK"
+    fail_msg: >-
+      {{ hermes_route_secret_check.stdout.strip() }} — a route is pinned to a secret the
+      reconciler does not hold, so the gateway will answer 401 and the completion of an invoice
+      will be announced to nobody. `subscribe` generates its own secret when --secret is omitted.
+    quiet: true
 
 # A route whose target did not take falls back to `Deliver: log` — the agent still runs and the
 # owner still hears nothing, which is the silent failure trip-wire 7 forbids. Asserted on the
