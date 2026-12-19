@@ -342,6 +342,16 @@ discovery.relabel "apiserver" {
     target_label = "instance"
     replacement  = "{{ inventory_hostname }}"
   }
+  // job, too, and not redundantly with prometheus.scrape's job_name below (2026-12-19).
+  // prometheus.exporter.blackbox stamps its targets with job="integrations/blackbox/<target name>",
+  // and a TARGET label beats the scrape's job_name — so these series arrived as
+  // job="integrations/blackbox/readyz" while every reader was written against job="apiserver".
+  // estate-status' /readyz check therefore matched nothing and read "no data" on production's first
+  // run, which looks identical to a control plane that cannot be probed at all.
+  rule {
+    target_label = "job"
+    replacement  = "apiserver"
+  }
 }
 
 prometheus.scrape "apiserver" {

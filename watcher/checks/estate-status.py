@@ -282,13 +282,22 @@ for h in EXPECTED:
 section(f"4. KUBERNETES ({TARGET})")
 check("nodes Ready", scalar(f'count(kube_node_status_condition{{{KSM_SEL},condition="Ready",status="true"}} == 1)'),
       red=T_["nodes"], higher_is_worse=False, nd=0, note=f"expected {T_['nodes']}; any node down is worth knowing")
+# `or vector(0)` alone is a FALSE GREEN, found on production's first run (2026-12-19): with no
+# kube-state-metrics in the cluster at all, count() over nothing fell through to 0 and the row read
+# a healthy "0" for a question that could not be asked. `nodes Ready` above has no fallback and
+# correctly said "no data" beside it, which is what exposed the difference. The fallback is still
+# wanted when KSM IS reporting and there genuinely are no bad pods, so gate it on KSM reporting:
+# no KSM series -> the `and on()` yields nothing -> NODATA -> "no data", not 0.
+KSM_UP = f'(count(kube_pod_status_phase{{{KSM_SEL}}}) > 0)'
 check("pods not Running/Succeeded",
-      scalar(f'count(kube_pod_status_phase{{{KSM_SEL}{NS_SEL},phase!="Running",phase!="Succeeded"}} == 1) or vector(0)'),
+      scalar(f'count(kube_pod_status_phase{{{KSM_SEL}{NS_SEL},phase!="Running",phase!="Succeeded"}} == 1)'
+             f' or (vector(0) and on() {KSM_UP})'),
       red=3, amber=1, nd=0)
 check_counter("container restarts", f"kube_pod_container_status_restarts_total{{{KSM_SEL}{NS_SEL}}}",
               red=5, amber=1)
 check("deployments below desired",
-      scalar(f'count(kube_deployment_status_replicas_available{{{KSM_SEL}{NS_SEL}}} < kube_deployment_spec_replicas{{{KSM_SEL}{NS_SEL}}}) or vector(0)'),
+      scalar(f'count(kube_deployment_status_replicas_available{{{KSM_SEL}{NS_SEL}}} < kube_deployment_spec_replicas{{{KSM_SEL}{NS_SEL}}})'
+             f' or (vector(0) and on() {KSM_UP})'),
       red=1, nd=0)
 
 # -------------------------------------------------------------- 5. etcd -----
