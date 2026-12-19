@@ -143,10 +143,29 @@
     check_mode: false
     when: alloy_probe_kubernetes | bool
 
+  # Answering on 6443 is NOT the same as being a control plane. kubespray runs nginx-proxy on every
+  # worker, listening on 127.0.0.1:6443 and forwarding to the API servers, so a worker answers
+  # /healthz exactly like a master does. Production found this on 2026-12-19: "control planes ready
+  # (/readyz)" counted 4 on a cluster with 3 control planes, because two workers were in the number.
+  # The row only reds BELOW the expected count, so workers padding it is a FALSE PASS — two of three
+  # control planes could be down and 1 + 3 workers would still read green.
+  #
+  # admin.conf is the same signal roles/kube_state_metrics and roles/cluster_scraper already use to
+  # find a control plane, and it works on south too, which is not kubespray and has no
+  # kube_control_plane group.
+  - name: Is this actually a control plane, or just something proxying 6443
+    ansible.builtin.stat:
+      path: /etc/kubernetes/admin.conf
+    register: alloy_admin_conf
+    changed_when: false
+    check_mode: false
+    when: alloy_probe_kubernetes | bool
+
   - name: Record which of them answered
     ansible.builtin.set_fact:
       alloy_has_etcd: "{{ (alloy_k8s_probe.results | default([]) | selectattr('item.name', 'equalto', 'etcd') | map(attribute='status') | first | default(0)) == 200 }}"
-      alloy_has_apiserver: "{{ (alloy_k8s_probe.results | default([]) | selectattr('item.name', 'equalto', 'apiserver') | map(attribute='status') | first | default(0)) == 200 }}"
+      alloy_has_apiserver: "{{ ((alloy_k8s_probe.results | default([]) | selectattr('item.name', 'equalto', 'apiserver') | map(attribute='status') | first | default(0)) == 200)
+                               and (alloy_admin_conf.stat.exists | default(false) | bool) }}"
     when: alloy_probe_kubernetes | bool
 
   - name: Report what was found
