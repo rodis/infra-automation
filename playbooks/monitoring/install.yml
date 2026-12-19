@@ -1,7 +1,8 @@
 ---
 # Install (or upgrade — it is idempotent) the self-hosted monitoring stack on the watcher VPS, as
 # `rods_brain`. AWX template "General: Monitoring: Install", inventory "Monitoring: VPS", credentials
-# "Machine: Monitoring VPS (rods_brain)" + "VictoriaMetrics writers", and optionally
+# "Machine: Monitoring VPS (rods_brain)" + at least one of "VictoriaMetrics writers" (owner-held) and
+# "VictoriaMetrics writers (agent)" (agent-held), and optionally
 # "VictoriaMetrics readers" + "VictoriaMetrics agent reader". Policy: monitoring-estate
 # (infra-objectives/CLAUDE.md). Plan: vault `tasks`, project self-hosted-metrics.
 #
@@ -155,9 +156,18 @@
     # samples (task alloy-restart-retry) and for upgrades. Handlers keep their order: vmauth first.
     monitoring_restart: []
 
-    # From the AWX credential "VictoriaMetrics writers": a JSON list of {"name", "token"}. Never in a
-    # repo, never in a vault the agent reads.
-    monitoring_writers: "{{ (monitoring_writers_json | default('[]')) | from_json }}"
+    # Writers, split by WHO OWNS THE TOKEN — the same reason readers are split below, and for the
+    # same unavoidable fact: the AWX API never returns a credential's secret, so one combined list
+    # could only be rewritten by somebody holding every token in it.
+    #   "VictoriaMetrics writers"         — JSON list of {name, token}; the owner writes it (south's)
+    #   "VictoriaMetrics writers (agent)" — JSON list of {name, token}; the agent generates these
+    #     straight into the credential under policy `monitoring-estate`, so adding production did
+    #     not require reading, re-pasting or rotating south's token.
+    # Both are optional and merged. The assertions below still see one list, so duplicate names and
+    # short tokens are caught across both sources rather than per credential.
+    monitoring_writers: >-
+      {{ ((monitoring_writers_json | default('[]')) | from_json)
+         + ((monitoring_writers_agent_json | default('[]')) | from_json) }}
     # Readers, routed to the query API only. Two AWX credentials, one per OWNER of a token, so no token
     # passes through someone else (owner, 2026-10-07):
     #   "VictoriaMetrics readers"      — JSON list of {name, token}; the owner writes it (the watcher's)
@@ -226,7 +236,8 @@
           - (monitoring_readers | length == 0) or (monitoring_readers | map(attribute='token') | map('length') | min >= 32)
           - monitoring_readers | map(attribute='name') | unique | length == monitoring_readers | length
         fail_msg: >-
-          No usable writers. Attach the AWX credential "VictoriaMetrics writers" (a JSON list of
+          No usable writers. Attach "VictoriaMetrics writers" and/or "VictoriaMetrics writers
+          (agent)" (each a JSON list of
           {"name", "token"}, every token at least 32 characters, names unique). A vmauth with no users
           is a public port that does nothing.
         quiet: true
