@@ -58,7 +58,11 @@ TARGETS = {
 }
 TARGET = sys.argv[1] if len(sys.argv) > 1 else "south"
 if TARGET not in TARGETS:
-    sys.exit(f"usage: {sys.argv[0]} [{'|'.join(TARGETS)}]")
+    # exit 2, not 1. In this file 1 means "reds were found" and 2 means "could not be answered"
+    # (see the two sys.exit(2) below and the final line). A bare sys.exit("...") exits 1, so an
+    # unknown target — a typo in a DAG's argument — used to be indistinguishable from production
+    # having real findings. check-platform-status.py already exits 2 here.
+    print(f"usage: {sys.argv[0]} [{'|'.join(TARGETS)}]", file=sys.stderr); sys.exit(2)
 T_ = TARGETS[TARGET]
 EXPECTED = T_["expected"]
 
@@ -188,7 +192,10 @@ def section(title):
 for _mod, _name in ((metrics, "metrics"), (logs, "logs")):
     _ok, _missing = _mod.configured()
     if not _ok:
-        sys.exit(f"{_name}: {_missing} not resolved - run me through agent/run.sh")
+        # Also 2: a missing credential is the monitoring path failing, not the estate being
+        # unhealthy. Exiting 1 here would have alerted "findings" the moment a token expired.
+        print(f"{_name}: {_missing} not resolved - run me through agent/run.sh", file=sys.stderr)
+        sys.exit(2)
 
 print("=" * 70)
 print(f"  ESTATE STATUS: {TARGET}  (read-only; mutates nothing)")
