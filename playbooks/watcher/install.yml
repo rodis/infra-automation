@@ -78,6 +78,21 @@
         step: aiven_healthy
         script: "check-aiven-status.py --json {{ watcher_home }}/results/aiven-healthy.json"
         description: "Evaluates objective aiven-healthy for Aiven project aware — services running, and every Kafka client certificate issued by the project's current CA, unexpired, and accepted by the broker. Read-only Aiven token, public TLS handshake."
+      # The cluster itself, added 2026-12-19 once production's collectors were installed and the
+      # checks had been run by hand against real data (which found four faults in the checkers).
+      # Clustered just after the infra checks so one `op run` warms the same credential cache.
+      - name: production-check-cluster-status
+        workspace: production
+        schedule: "5 * * * *"
+        step: estate_status
+        script: estate-status.py production
+        description: "Production's overall status — checks/estate-status.py production: collectors, hosts, Kubernetes nodes and pods, API server /readyz, logs. Read-only."
+      - name: production-check-platform-status
+        workspace: production
+        schedule: "6 * * * *"
+        step: platform_healthy
+        script: check-platform-status.py production
+        description: "Evaluates objective platform-healthy for production — Traefik, cert-manager and the Doppler operator, read from kube-state-metrics plus public HTTPS probes. Refuses to grade (exit 2) while kube-state-metrics is absent rather than reporting a guess."
       # Gmail credential health through a canary webhook (inference connectors/n8n/gmail-canary).
       - name: production-check-gmail-status
         workspace: production
