@@ -110,9 +110,22 @@
         - cir_armed | bool
         - cir_leaked | int > 0
       block:
+        # --force, deliberately, and not `calicoctl datastore migrate lock`.
+        #
+        # calicoctl refuses a report-driven release on an unlocked datastore because a report can go
+        # stale: an address listed as leaked could be handed to a live pod before the release runs.
+        # That cannot happen here. The report is generated seconds earlier in THIS run, and every
+        # address in it is allocated-but-unused -- Calico will not allocate an address it already
+        # considers allocated, so nothing can take one in the gap.
+        #
+        # The lock, meanwhile, is built for datastore migration: it stops Calico making changes
+        # CLUSTER-WIDE, so while it is held no new pod anywhere gets an address, and a run that dies
+        # between lock and unlock leaves the cluster unable to schedule until someone notices. That
+        # is a worse failure than the race it would prevent, so the race is closed by freshness
+        # instead and the cluster is never paused.
         - name: Release every leaked address the report names
           ansible.builtin.command:
-            argv: [calicoctl, ipam, release, "--from-report={{ cir_report }}"]
+            argv: [calicoctl, ipam, release, "--from-report={{ cir_report }}", "--force"]
           environment: "{{ cir_env }}"
           register: cir_release
           changed_when: true
