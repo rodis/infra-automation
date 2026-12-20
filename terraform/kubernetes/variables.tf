@@ -15,7 +15,18 @@ variable "key_pair" {
 }
 
 variable "IMAGE_UUID" {
-  type = string
+  # Optional override. Leave it unset and the image is looked up by NAME instead (see IMAGE_NAME):
+  # DreamCompute issues a NEW uuid every time it refreshes an image, so a pinned uuid silently rots
+  # and every create fails with "Can not find requested image" — which is what east did on
+  # 2026-12-20, when all three stacks still pinned c0d41831-52b6-4858-88bf-af1e6cba211e.
+  type    = string
+  default = ""
+}
+
+variable "IMAGE_NAME" {
+  # Looked up at plan time, so a refreshed image is picked up without anyone editing a uuid.
+  type    = string
+  default = "Debian-12"
 }
 
 variable "network" {

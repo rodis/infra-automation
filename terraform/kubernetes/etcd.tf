@@ -25,7 +25,7 @@ resource "openstack_blockstorage_volume_v3" "etcd" {
 resource "openstack_compute_instance_v2" "etcd" {
   count = var.ETCD
   name = "k8s-${var.INTERNAL_AZ}-etcd-${count.index+1}"
-  image_id = var.IMAGE_UUID
+  image_id = local.image_id
   flavor_name = coalesce(var.ETCD_FLAVOR, var.master_flavor_name)
   key_pair = var.key_pair
   security_groups = [
@@ -50,6 +50,11 @@ resource "openstack_compute_instance_v2" "etcd" {
     { groups = "etcd" },
     var.ETCD_VOLUME_SIZE > 0 ? { etcd_volume = openstack_blockstorage_volume_v3.etcd[count.index].id } : {}
   )
+
+  lifecycle {
+    # image_id is ForceNew: without this, refreshing the image replaces the whole cluster.
+    ignore_changes = [image_id]
+  }
 }
 
 resource "openstack_compute_volume_attach_v2" "etcd" {
