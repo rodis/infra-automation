@@ -53,8 +53,10 @@ TARGETS = {
         expected=["k8s-east-etcd-1", "k8s-east-master-1", "k8s-east-master-2", "k8s-east-node-1",
                   "k8s-north-master-1", "k8s-north-node-1", "k8s-north-node-2"],
         ksm="k8s-production", hosts="k8s-(east|north)-.*", nodes=6, control_plane=3,
-        namespaces="kube-system|traefik|cert-manager|doppler-operator-system|monitoring",
-        sections={"apiserver"}),
+        # aware-reconciler added 2026-12-20: the operator runs here and its pods were outside every
+        # namespace this graded, so a crash-looping reconciler would not have shown up above.
+        namespaces="kube-system|traefik|cert-manager|doppler-operator-system|monitoring|aware-reconciler",
+        sections={"apiserver", "reconciler"}),
 }
 TARGET = sys.argv[1] if len(sys.argv) > 1 else "south"
 if TARGET not in TARGETS:
@@ -365,6 +367,37 @@ if "awx" in T_["sections"]:
             line("API answering", "FAILED", str(e)[:40]); findings.append(("RED", "AWX API not answering"))
 
 # -------------------------------------------------------------- 8. logs -----
+# ------------------------------------------------------- 7b. reconciler -----
+# The operator states its health in the status block of its own objects, and that is what is graded
+# here. "The pod is Running" is NOT the question: the failure mode that matters is a live operator
+# whose timers have stopped, which looks identical to a quiet one from the outside -- the sweep
+# reports nothing to do either way. So the signal is the AGE of the last pass.
+#
+# Thresholds are first cut (2026-12-20) from the timers as configured -- sweep every 5m, the other
+# two slower -- set wide enough that one missed tick is not an alarm. Tighten them once there is a
+# week of data; a threshold guessed once and never revisited is how a check stops meaning anything.
+if "reconciler" in T_["sections"]:
+    section("7b. RECONCILER  -- the operator's own objects; a stopped timer reads as 'nothing to do'")
+    for kind, metric, red_h, amber_h in (("task sweep",   "tasksweep_last_sweep",   1.0,  0.5),
+                                         ("process",      "process_last_pass",      6.0,  3.0),
+                                         ("sender purge", "senderpurge_last_pass",  6.0,  3.0)):
+        check(f"{kind}: hours since last pass",
+              scalar(f'(time() - max(kube_customresource_{metric}{{{KSM_SEL}}})) / 3600'),
+              red=red_h, amber=amber_h, unit="h", nd=2,
+              note="the operator is live but idle if this climbs")
+    # Phase, graded only where the series exists: if the CRD's phase strings ever differ from the
+    # list in the ksm role, this reads "no data" rather than quietly reporting a healthy 0.
+    for kind, metric, healthy in (("task sweep",   "tasksweep_phase",   "InSync"),
+                                  ("process",      "process_phase",     "Idle"),
+                                  ("sender purge", "senderpurge_phase", "Clean")):
+        check(f"{kind}: phase {healthy}",
+              scalar(f'max(kube_customresource_{metric}{{{KSM_SEL},phase="{healthy}"}})'),
+              red=1, higher_is_worse=False, nd=0,
+              note=f"0 means the object left {healthy}")
+    check("sender purge: refused last pass",
+          scalar(f'max(kube_customresource_senderpurge_refused{{{KSM_SEL}}})'),
+          red=1, amber=None, nd=0, note="mail the purge would not touch; investigate rather than ignore")
+
 section("8. LOGS  -- graded on the last 5m; longer windows are context only")
 # Each of these is asked over 6h AND over 30m. The long window says whether it happened; the
 # short one says whether it is STILL happening, and only the second is actionable. Without the
