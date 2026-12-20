@@ -28,6 +28,13 @@
 #   - DNS. If the control-plane endpoint is a name with one record per master, the new node's
 #     address has to be added by hand. This playbook says so at the end rather than guessing.
 #
+# THE ADDRESS IN THE JOIN COMMAND: `kubeadm token create --print-join-command` prints the address
+# from the kubeconfig it runs under, and on kubespray every master's admin.conf says
+# https://127.0.0.1:6443 -- the node-local proxy. Handed to a new node verbatim, that tells it to
+# join ITSELF, and it fails with "connection refused" after a five-minute preflight. The address is
+# therefore replaced with the cluster's controlPlaneEndpoint, which preflight has already read and
+# proven reachable from this node.
+#
 # SECRETS: the certificate key and the join command both contain credentials, and every tool result
 # in an agent session is written to disk. Both are generated with `no_log: true` and handed to the
 # new node as a root-only file, so the command line that runs is `bash <file>` and kubeadm's own
@@ -89,6 +96,25 @@
         fail_msg: >-
           {{ cpj_new }} is in the etcd group, so this cluster stacks etcd on its masters. Joining
           one changes etcd membership: use kubespray's recover-control-plane.yml, not this.
+
+    - name: The node has the binaries a join needs
+      # Found the hard way on 2026-12-20: "Prepare for kubespray" preps the OS, it does not install
+      # kubeadm/kubelet/containerd -- kubespray does. Without this check the play mints a
+      # certificate key and a token and only THEN discovers the binary is missing.
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: cpj_bins
+      loop:
+        - /usr/local/bin/kubeadm
+        - /usr/local/bin/kubelet
+
+    - name: Stop if the node was never built by kubespray
+      ansible.builtin.assert:
+        that: cpj_bins.results | map(attribute='stat.exists') | select | list | length == 2
+        fail_msg: >-
+          {{ cpj_new }} is missing kubeadm and/or kubelet. Install the node components first --
+          cluster.yml with tags bootstrap-os,preinstall,container-engine,download,node, limited to
+          this host AND the etcd hosts (their facts are needed) -- then run this again.
 
     - name: The node has not already joined
       ansible.builtin.stat:
@@ -178,7 +204,9 @@
             content: |
               #!/bin/bash
               set -euo pipefail
-              {{ cpj_token.stdout | trim }} \
+              {{ cpj_token.stdout | trim
+                 | regex_replace('^kubeadm join +[^ ]+',
+                                 'kubeadm join ' + (cpj_endpoint.stdout | trim)) }} \
                 --control-plane \
                 --certificate-key {{ cpj_upload.stdout_lines | last | trim }}
           no_log: true
