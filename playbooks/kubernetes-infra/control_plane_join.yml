@@ -125,7 +125,50 @@
         fail_msg: >-
           {{ cpj_new }} is missing kubeadm and/or kubelet. Install the node components first --
           cluster.yml with tags bootstrap-os,preinstall,container-engine,download,node, limited to
-          this host AND the etcd hosts (their facts are needed) -- then run this again.
+          this host AND the etcd hosts (their facts are needed) -- then run this again. kubectl
+          itself comes from the `kubectl` tag, which is separate from `client`.
+
+    - name: The node has its external-etcd client certificate
+      # kubeadm reads etcd.external.certFile from the ClusterConfiguration and expects the file to
+      # be on THIS node. kubespray owns those certs; `cluster.yml --tags etcd,etcd-secrets` places
+      # them. Without this the join dies inside control-plane-prepare.
+      ansible.builtin.stat:
+        path: "/etc/ssl/etcd/ssl/node-{{ cpj_new }}.pem"
+      register: cpj_etcd_cert
+
+    - name: Stop if the etcd client certificate is missing
+      ansible.builtin.assert:
+        that: cpj_etcd_cert.stat.exists
+        fail_msg: >-
+          /etc/ssl/etcd/ssl/node-{{ cpj_new }}.pem is missing, so kubeadm cannot talk to the
+          external etcd. Run cluster.yml with tags etcd,etcd-secrets, limited to this host AND the
+          etcd hosts, then run this again.
+
+    - name: Does this cluster use a kubespray scheduler config
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubescheduler-config.yaml
+      delegate_to: "{{ cpj_from }}"
+      register: cpj_sched_src
+      changed_when: false
+      check_mode: false
+
+    - name: And does the joining node have it
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubescheduler-config.yaml
+      register: cpj_sched_new
+
+    - name: Stop if the scheduler config is missing or is a directory
+      # kubeadm's scheduler manifest mounts this path as a hostPath. A hostPath whose source does
+      # not exist is created as a DIRECTORY, and kube-scheduler then crash-loops on
+      # "is a directory" while kubeadm waits for it (seen 2026-12-20). Catch it before the join
+      # rather than after, because the directory has to be removed by hand once it exists.
+      ansible.builtin.assert:
+        that:
+          - not cpj_sched_src.stat.exists or (cpj_sched_new.stat.exists and cpj_sched_new.stat.isreg)
+        fail_msg: >-
+          {{ cpj_from }} has /etc/kubernetes/kubescheduler-config.yaml but {{ cpj_new }} does not
+          have it as a regular file. Run cluster.yml with tags facts,master,client,kubectl across
+          ALL control planes (their facts are aggregated into the cert SANs) before joining.
 
     - name: The node has not already joined
       ansible.builtin.stat:
@@ -240,10 +283,40 @@
         - name: Run the join
           # The command line holds no secret, so kubeadm's output is readable -- which is the whole
           # reason the credentials went into a file instead of onto the argument list.
+          #
+          # failed_when: false is deliberate. kubeadm's wait-control-plane phase polls each
+          # component's livez and gives up before a slow kube-scheduler answers, exiting non-zero
+          # on a join that completes seconds later -- seen on 2026-12-20, where the node was Ready
+          # in the cluster while this task had just "failed". The exit code is a hint; the verdict
+          # is whether the node joined, which the next task actually asks the cluster.
           ansible.builtin.command:
             cmd: "bash {{ cpj_join_script }}"
           register: cpj_join
+          failed_when: false
           changed_when: true
+
+        - name: Wait for the cluster to agree that it joined
+          ansible.builtin.shell:
+            cmd: >-
+              set -o pipefail;
+              {{ kubectl }} get node {{ cpj_new }} --no-headers 2>/dev/null | awk '{print $2}'
+          args:
+            executable: /bin/bash
+          delegate_to: "{{ cpj_from }}"
+          register: cpj_ready
+          changed_when: false
+          failed_when: false
+          retries: "{{ (cpj_ready_timeout | int / 10) | int }}"
+          delay: 10
+          until: cpj_ready.stdout | trim == "Ready"
+
+        - name: Fail with kubeadm's own output if it did not join
+          ansible.builtin.fail:
+            msg: >-
+              {{ cpj_new }} did not reach Ready within {{ cpj_ready_timeout }}s (last seen:
+              '{{ cpj_ready.stdout | trim | default("absent", true) }}').
+              kubeadm said: {{ cpj_join.stderr_lines | default([]) | join(' / ') }}
+          when: cpj_ready.stdout | trim != "Ready"
 
         - name: Show what kubeadm did
           ansible.builtin.debug:
@@ -256,20 +329,6 @@
             state: absent
 
   post_tasks:
-
-    - name: Wait for the new node to report Ready
-      ansible.builtin.shell:
-        cmd: >-
-          set -o pipefail;
-          {{ kubectl }} get node {{ cpj_new }} --no-headers | awk '{print $2}'
-      args:
-        executable: /bin/bash
-      delegate_to: "{{ cpj_from }}"
-      register: cpj_ready
-      changed_when: false
-      retries: "{{ (cpj_ready_timeout | int / 10) | int }}"
-      delay: 10
-      until: cpj_ready.stdout | trim == "Ready"
 
     - name: The new API server serves the control-plane endpoint's name
       # The join is only useful if clients reaching the endpoint can land on THIS node.
