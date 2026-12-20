@@ -279,6 +279,21 @@
         {{ 'YES (scraping here)' if alloy_has_ksm | default(false) else 'no' }}
     when: alloy_scrape_kube_state_metrics | bool
 
+  # Dependency probes, from one host for the same reason kube-state-metrics is scraped from one:
+  # the answer is about the endpoint, not about the machine that asked.
+  - name: Decide whether this host runs the dependency probes
+    ansible.builtin.set_fact:
+      alloy_is_probe_host: >-
+        {{ (alloy_http_probes | default([]) | length > 0)
+           and inventory_hostname == (groups['kube_control_plane'] | default([inventory_hostname]) | sort | first) }}
+
+  - name: Report the probes
+    ansible.builtin.debug:
+      msg: >-
+        {{ inventory_hostname }}: dependency probes
+        {{ 'YES -> ' ~ (alloy_http_probes | map(attribute='name') | join(', '))
+           if alloy_is_probe_host | bool else 'no' }}
+
   # Pod logs. Same discovery principle as everything else here: ask the host.
   - name: Look for a kubelet pod log directory
     ansible.builtin.stat:
