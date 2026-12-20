@@ -1,0 +1,239 @@
+---
+# Join a replacement (or additional) control-plane node to an existing kubespray cluster.
+#
+# WHY THIS EXISTS: kubespray cannot do it for the node we needed it for. Its documented route is
+# `cluster.yml --limit=kube_control_plane`, but kubespray explicitly does not support adding a
+# control plane in the FIRST position of the kube_control_plane group -- and OpenStack names the
+# replacement after the machine it replaces, so k8s-<az>-master-1 lands back in slot 0 and sorts
+# first. On 2026-12-20 that was exactly the case: k8s-east-master-1 died, was rebuilt by Terraform
+# under the same name, and no verb in this estate could put it back in the cluster.
+#
+# It is also not expressible as an AWX ad-hoc command: the bootstrap token and certificate key are
+# minted on an EXISTING master and consumed on the NEW one, which needs delegation between two
+# hosts. One module against one host cannot do that.
+#
+# WHAT IT CHANGES:
+#   1. Uploads the control-plane certificates into the kubeadm-certs Secret (they expire in 2h);
+#   2. Mints a bootstrap token (24h);
+#   3. Runs `kubeadm join --control-plane` on the new node, which starts its API server, controller
+#      manager, scheduler and kubelet, and registers it as a Node.
+#
+# WHAT IT DOES NOT CHANGE:
+#   - Any existing master. Their certificates, manifests and kubeconfigs are untouched. The new
+#     node's API server certificate is issued from the kubeadm-config ConfigMap, so it inherits
+#     whatever certSANs the cluster already carries -- including the controlPlaneEndpoint name.
+#   - etcd. With external etcd the new master is an API server client, not an etcd member, so there
+#     is no membership change and no quorum risk. With STACKED etcd this playbook refuses to run:
+#     joining a stacked master does change etcd membership, and that deserves its own verb.
+#   - DNS. If the control-plane endpoint is a name with one record per master, the new node's
+#     address has to be added by hand. This playbook says so at the end rather than guessing.
+#
+# SECRETS: the certificate key and the join command both contain credentials, and every tool result
+# in an agent session is written to disk. Both are generated with `no_log: true` and handed to the
+# new node as a root-only file, so the command line that runs is `bash <file>` and kubeadm's own
+# output -- the useful part when a join fails -- stays readable. The file is removed in `always`.
+#
+# THE OUTAGE: none expected. Nothing restarts on an existing master. kubeadm's own docs note that
+# adding a control plane can briefly disturb API availability on clusters where the apiserver list
+# changes; with external etcd and a fixed endpoint, that does not apply here.
+#
+# HOW TO RUN IT, from AWX ("General: Kubernetes: Cluster: Join control plane"):
+#   inventory:  the cluster's constructed inventory (e.g. Production: Kubernetes: Cluster)
+#   credential: the machine credential for those hosts
+#   become:     yes
+#   extra vars: cpj_new=k8s-east-master-1
+#               cpj_source=k8s-east-master-2     # optional; defaults to the first OTHER master
+#
+# Dry run first: every check below runs before anything is created, so `--check` reports whether
+# the preconditions hold without minting anything.
+
+- name: Join a control-plane node
+  hosts: "{{ cpj_new | default('') }}"
+  gather_facts: true
+  become: true
+
+  vars:
+    kubectl: kubectl --kubeconfig /etc/kubernetes/admin.conf
+    cpj_join_script: /root/.kubeadm-control-plane-join.sh
+    cpj_ready_timeout: 300
+
+  pre_tasks:
+
+    - name: A target was named
+      ansible.builtin.assert:
+        that: cpj_new is defined and cpj_new | length > 0
+        fail_msg: "Pass -e cpj_new=<hostname>; it must be a host in kube_control_plane."
+      run_once: true
+
+    - name: The target is a control-plane host in this inventory
+      ansible.builtin.assert:
+        that: cpj_new in groups.get('kube_control_plane', [])
+        fail_msg: >-
+          {{ cpj_new }} is not in kube_control_plane. This playbook joins control planes; a worker
+          is scale.yml's job.
+
+    - name: Choose the master to mint the credentials on
+      ansible.builtin.set_fact:
+        cpj_from: "{{ cpj_source | default((groups['kube_control_plane'] | difference([cpj_new]))[0], true) }}"
+
+    - name: The source master is not the node being joined
+      ansible.builtin.assert:
+        that: cpj_from != cpj_new
+        fail_msg: "cpj_source must be an EXISTING master, not {{ cpj_new }} itself."
+
+    - name: Refuse a stacked-etcd cluster
+      # Joining a stacked master changes etcd membership. That is a different operation with a
+      # quorum risk, and it is not what this playbook was reviewed for.
+      ansible.builtin.assert:
+        that: cpj_new not in groups.get('etcd', [])
+        fail_msg: >-
+          {{ cpj_new }} is in the etcd group, so this cluster stacks etcd on its masters. Joining
+          one changes etcd membership: use kubespray's recover-control-plane.yml, not this.
+
+    - name: The node has not already joined
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: cpj_already
+
+    - name: Stop if it is already a member
+      ansible.builtin.assert:
+        that: not cpj_already.stat.exists
+        fail_msg: >-
+          {{ cpj_new }} already has /etc/kubernetes/kubelet.conf, so it is already part of a
+          cluster. Joining twice is not a repair; reset it first if that is what you mean.
+
+    - name: Every existing node is Ready before we start
+      # Rule 3: a join is not the time to discover the cluster was already degraded.
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          {{ kubectl }} get nodes --no-headers | awk '$2 != "Ready" {print $1}'
+      args:
+        executable: /bin/bash
+      delegate_to: "{{ cpj_from }}"
+      register: cpj_not_ready
+      changed_when: false
+      check_mode: false
+      failed_when: cpj_not_ready.stdout | trim | length > 0
+
+    - name: Read the control-plane endpoint the new node will be told to contact
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          {{ kubectl }} -n kube-system get cm kubeadm-config -o jsonpath='{.data.ClusterConfiguration}'
+          | awk '/^controlPlaneEndpoint:/ {print $2}'
+      args:
+        executable: /bin/bash
+      delegate_to: "{{ cpj_from }}"
+      register: cpj_endpoint
+      changed_when: false
+      check_mode: false
+
+    - name: The cluster has a stable endpoint
+      ansible.builtin.assert:
+        that: cpj_endpoint.stdout | trim | length > 0
+        fail_msg: >-
+          This cluster has no controlPlaneEndpoint. kubeadm refuses to add a control plane without
+          one: run control_plane_endpoint.yml first.
+
+    - name: The endpoint resolves and answers from the new node
+      # If the endpoint is a name with one A record per master, a dead record here is a coin-flip
+      # failure later. Checking from the JOINING node is the point: it is the one that must reach it.
+      ansible.builtin.uri:
+        url: "https://{{ cpj_endpoint.stdout | trim }}/readyz"
+        validate_certs: false
+        timeout: 10
+      register: cpj_reachable
+      retries: 3
+      delay: 5
+      until: cpj_reachable is not failed
+
+  tasks:
+
+    - name: Join
+      block:
+
+        - name: Upload the control-plane certificates and mint a certificate key
+          ansible.builtin.command:
+            cmd: kubeadm init phase upload-certs --upload-certs
+          delegate_to: "{{ cpj_from }}"
+          register: cpj_upload
+          no_log: true
+          changed_when: true
+
+        - name: Mint a join command
+          ansible.builtin.command:
+            cmd: kubeadm token create --print-join-command
+          delegate_to: "{{ cpj_from }}"
+          register: cpj_token
+          no_log: true
+          changed_when: true
+
+        - name: Write the join as a root-only script, so no secret reaches a log
+          ansible.builtin.copy:
+            dest: "{{ cpj_join_script }}"
+            mode: "0600"
+            owner: root
+            group: root
+            content: |
+              #!/bin/bash
+              set -euo pipefail
+              {{ cpj_token.stdout | trim }} \
+                --control-plane \
+                --certificate-key {{ cpj_upload.stdout_lines | last | trim }}
+          no_log: true
+
+        - name: Run the join
+          # The command line holds no secret, so kubeadm's output is readable -- which is the whole
+          # reason the credentials went into a file instead of onto the argument list.
+          ansible.builtin.command:
+            cmd: "bash {{ cpj_join_script }}"
+          register: cpj_join
+          changed_when: true
+
+        - name: Show what kubeadm did
+          ansible.builtin.debug:
+            var: cpj_join.stdout_lines
+
+      always:
+        - name: Remove the join script
+          ansible.builtin.file:
+            path: "{{ cpj_join_script }}"
+            state: absent
+
+  post_tasks:
+
+    - name: Wait for the new node to report Ready
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          {{ kubectl }} get node {{ cpj_new }} --no-headers | awk '{print $2}'
+      args:
+        executable: /bin/bash
+      delegate_to: "{{ cpj_from }}"
+      register: cpj_ready
+      changed_when: false
+      retries: "{{ (cpj_ready_timeout | int / 10) | int }}"
+      delay: 10
+      until: cpj_ready.stdout | trim == "Ready"
+
+    - name: The new API server serves the control-plane endpoint's name
+      # The join is only useful if clients reaching the endpoint can land on THIS node.
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          openssl x509 -in /etc/kubernetes/pki/apiserver.crt -noout -text
+          | grep -c '{{ (cpj_endpoint.stdout | trim).split(":")[0] }}'
+      args:
+        executable: /bin/bash
+      register: cpj_san
+      changed_when: false
+      failed_when: cpj_san.stdout | trim | int < 1
+
+    - name: What is left for a human
+      ansible.builtin.debug:
+        msg:
+          - "{{ cpj_new }} joined and is Ready."
+          - "DNS is NOT updated by this playbook. If {{ (cpj_endpoint.stdout | trim).split(':')[0] }}
+             resolves to one address per master, add this node's address to it, and remove any
+             address belonging to a master that no longer exists."
