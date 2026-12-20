@@ -13,7 +13,8 @@
 # hosts. One module against one host cannot do that.
 #
 # WHAT IT CHANGES:
-#   1. Uploads the control-plane certificates into the kubeadm-certs Secret (they expire in 2h);
+#   1. Copies the control-plane PKI (cluster CA, service-account and front-proxy keys) from an
+#      existing master to the new node;
 #   2. Mints a bootstrap token (24h);
 #   3. Runs `kubeadm join --control-plane` on the new node, which starts its API server, controller
 #      manager, scheduler and kubelet, and registers it as a Node.
@@ -62,6 +63,16 @@
   vars:
     kubectl: kubectl --kubeconfig /etc/kubernetes/admin.conf
     cpj_join_script: /root/.kubeadm-control-plane-join.sh
+    # What a control-plane join needs that a worker join does not. The etcd client certificates
+    # are NOT here: kubespray puts those under /etc/ssl/etcd/ssl, and the cluster's
+    # ClusterConfiguration points at them by path.
+    cpj_pki_files:
+      - ca.crt
+      - ca.key
+      - sa.key
+      - sa.pub
+      - front-proxy-ca.crt
+      - front-proxy-ca.key
     cpj_ready_timeout: 300
 
   pre_tasks:
@@ -179,13 +190,29 @@
     - name: Join
       block:
 
-        - name: Upload the control-plane certificates and mint a certificate key
-          ansible.builtin.command:
-            cmd: kubeadm init phase upload-certs --upload-certs
+        - name: Read the control-plane PKI from the source master
+          # NOT `kubeadm init phase upload-certs` + --certificate-key. That path downloads the
+          # certs from the kubeadm-certs Secret, and on an EXTERNAL-etcd cluster kubeadm also
+          # expects external-etcd{,-ca}.crt in that Secret -- which upload-certs does not put
+          # there. The join then dies in control-plane-prepare/download-certs. Since this playbook
+          # only supports external etcd (it refuses stacked above), the certs are copied directly
+          # instead, which is what kubeadm's own external-etcd documentation says to do.
+          ansible.builtin.slurp:
+            src: "/etc/kubernetes/pki/{{ item }}"
           delegate_to: "{{ cpj_from }}"
-          register: cpj_upload
+          register: cpj_pki
           no_log: true
-          changed_when: true
+          loop: "{{ cpj_pki_files }}"
+
+        - name: Place the control-plane PKI on the joining node
+          ansible.builtin.copy:
+            dest: "/etc/kubernetes/pki/{{ item.item }}"
+            content: "{{ item.content | b64decode }}"
+            owner: root
+            group: root
+            mode: "{{ '0600' if item.item is search('\\.key$|^sa\\.') else '0644' }}"
+          loop: "{{ cpj_pki.results }}"
+          no_log: true
 
         - name: Mint a join command
           ansible.builtin.command:
@@ -207,8 +234,7 @@
               {{ cpj_token.stdout | trim
                  | regex_replace('^kubeadm join +[^ ]+',
                                  'kubeadm join ' + (cpj_endpoint.stdout | trim)) }} \
-                --control-plane \
-                --certificate-key {{ cpj_upload.stdout_lines | last | trim }}
+                --control-plane
           no_log: true
 
         - name: Run the join
