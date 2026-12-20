@@ -317,6 +317,48 @@ prometheus.relabel "etcd_keep" {
   }
 }
 {% endif %}
+{% if alloy_is_probe_host | default(false) %}
+// Dependency probes — the endpoints this cluster's workloads call, probed the way they call them.
+//
+// The reconciler reaches n8n over the public ingress, so that is what is probed: DNS, TLS, traefik
+// and the pod, in one answer. A health path only -- a GET to a webhook would run the workflow.
+//
+// Labelled instance=<name>, job="dependency": the series is about the ENDPOINT, not about whichever
+// control plane happened to ask. Same reasoning as kube-state-metrics' cluster label.
+prometheus.exporter.blackbox "dependency" {
+  config = "{ modules: { health: { prober: http, timeout: 10s, http: { valid_status_codes: [200], fail_if_not_matches_regexp: [] } } } }"
+{% for probe in alloy_http_probes %}
+
+  target {
+    name    = "{{ probe.name }}"
+    address = "{{ probe.url }}"
+    module  = "health"
+  }
+{% endfor %}
+}
+
+discovery.relabel "dependency" {
+  targets = prometheus.exporter.blackbox.dependency.targets
+  // Both labels are set explicitly. A target label beats prometheus.scrape's job_name, so without
+  // this the series arrive as job="integrations/blackbox/<name>" and every reader misses them --
+  // the mistake already paid for once on the apiserver probe (2026-12-19).
+  rule {
+    source_labels = ["__param_target"]
+    target_label  = "probe_url"
+  }
+  rule {
+    target_label = "job"
+    replacement  = "dependency"
+  }
+}
+
+prometheus.scrape "dependency" {
+  targets         = discovery.relabel.dependency.output
+  scrape_interval = "{{ alloy_scrape_interval }}"
+  job_name        = "dependency"
+  forward_to      = [{{ metrics_sinks }}]
+}
+{% endif %}
 {% if alloy_has_apiserver | default(false) %}
 // API server readiness — filled in 2026-09-28; this block used to be empty ("a follow-up").
 //

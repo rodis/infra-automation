@@ -55,7 +55,7 @@ TARGETS = {
         ksm="k8s-production", hosts="k8s-(east|north)-.*", nodes=6, control_plane=3,
         # aware-reconciler added 2026-12-20: the operator runs here and its pods were outside every
         # namespace this graded, so a crash-looping reconciler would not have shown up above.
-        namespaces="kube-system|traefik|cert-manager|doppler-operator-system|monitoring|aware-reconciler",
+        namespaces="kube-system|traefik|cert-manager|doppler-operator-system|monitoring|aware-reconciler|n8n",
         sections={"apiserver", "reconciler"}),
 }
 TARGET = sys.argv[1] if len(sys.argv) > 1 else "south"
@@ -377,7 +377,7 @@ if "awx" in T_["sections"]:
 # two slower -- set wide enough that one missed tick is not an alarm. Tighten them once there is a
 # week of data; a threshold guessed once and never revisited is how a check stops meaning anything.
 if "reconciler" in T_["sections"]:
-    section("7b. RECONCILER  -- the operator's own objects; a stopped timer reads as 'nothing to do'")
+    section("7b. RECONCILER  -- its own objects, and n8n, without which it cannot work")
     for kind, metric, red_h, amber_h in (("task sweep",   "tasksweep_last_sweep",   1.0,  0.5),
                                          ("process",      "process_last_pass",      6.0,  3.0),
                                          ("sender purge", "senderpurge_last_pass",  6.0,  3.0)):
@@ -397,6 +397,20 @@ if "reconciler" in T_["sections"]:
     check("sender purge: refused last pass",
           scalar(f'max(kube_customresource_senderpurge_refused{{{KSM_SEL}}})'),
           red=1, amber=None, nd=0, note="mail the purge would not touch; investigate rather than ignore")
+
+    # n8n is graded HERE, not in a section of its own, because for the reconciler it is not a
+    # neighbouring service -- every Gmail search, trash and label call it makes is an n8n webhook.
+    # Both sides can be perfectly healthy while the path between them is not, and the only symptom
+    # would be a sweep that quietly stops closing tasks. The probe runs from a control plane against
+    # the public URL the reconciler itself uses, so DNS, TLS, traefik and the pod are all inside the
+    # one answer. A health path, never a webhook: a GET to a webhook runs the workflow behind it.
+    check("n8n reachable (the reconciler's dependency)",
+          scalar('max(probe_success{job="dependency",instance="n8n"})'),
+          red=1, higher_is_worse=False, nd=0,
+          note="0 means the reconciler cannot reach Gmail at all")
+    check("n8n probe latency",
+          scalar('max(probe_duration_seconds{job="dependency",instance="n8n"})'),
+          red=5, amber=2, unit="s", nd=2, note="whole path: DNS, TLS, ingress, pod")
 
 section("8. LOGS  -- graded on the last 5m; longer windows are context only")
 # Each of these is asked over 6h AND over 30m. The long window says whether it happened; the

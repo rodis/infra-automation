@@ -114,3 +114,21 @@ alloy_ksm_port: 30080
 # it with a hostname is the same mistake as stamping AWX's metrics with the name of the box that
 # collected them -- it reads as a per-host fact and is not one.
 alloy_cluster_name: "{{ inventory_hostname | regex_replace('^(k8s-[a-z]+)-.*$', '\\1') }}"
+
+# DEPENDENCY PROBES (2026-12-20). HTTP endpoints this cluster's own workloads depend on, probed
+# from the outside exactly as those workloads reach them -- DNS, ingress, TLS, the pod behind it.
+#
+# Added because the reconciler cannot do its job without n8n: every Gmail search, trash and label
+# call is an n8n webhook. "The reconciler pod is Running" and "n8n's pods are Running" can both be
+# true while the path between them is broken, and the first sign would be a sweep that quietly
+# stops closing tasks. A probe of the URL the caller actually uses is the only check that covers
+# the whole path.
+#
+# Probe a HEALTH endpoint, never a webhook: a GET to a webhook runs the workflow behind it.
+#
+# Empty here on purpose -- what a cluster depends on belongs to the cluster, so the list is set on
+# the tenant inventories. Probed from ONE control plane, like kube-state-metrics, because three
+# control planes probing the same URL says the same thing three times.
+alloy_http_probes: []
+#   - name: n8n
+#     url: https://n8n.example/healthz
