@@ -32,7 +32,7 @@ resource "openstack_blockstorage_volume_v3" "master_etcd" {
 resource "openstack_compute_instance_v2" "master" {
   count = var.MASTERS
   name = "k8s-${var.INTERNAL_AZ}-master-${count.index+1}"
-  image_id = var.IMAGE_UUID
+  image_id = local.image_id
   flavor_name = var.master_flavor_name
   key_pair = var.key_pair
   security_groups = concat([
@@ -60,6 +60,11 @@ resource "openstack_compute_instance_v2" "master" {
     { groups = var.MASTER_ETCD_VOLUME_SIZE > 0 ? "kube_control_plane,nginx_ingress_controller,etcd" : "kube_control_plane,nginx_ingress_controller" },
     var.MASTER_ETCD_VOLUME_SIZE > 0 ? { etcd_volume = openstack_blockstorage_volume_v3.master_etcd[count.index].id } : {}
   )
+
+  lifecycle {
+    # image_id is ForceNew: without this, refreshing the image replaces the whole cluster.
+    ignore_changes = [image_id]
+  }
 }
 
 resource "openstack_compute_volume_attach_v2" "master_etcd" {

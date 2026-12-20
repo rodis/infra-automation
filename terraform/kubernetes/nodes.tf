@@ -1,7 +1,7 @@
 resource "openstack_compute_instance_v2" "node" {
   count = var.NODES
   name = "k8s-${var.INTERNAL_AZ}-node-${count.index+1}"
-  image_id = var.IMAGE_UUID
+  image_id = local.image_id
   flavor_name = var.node_flavor_name
   key_pair = var.key_pair
   security_groups = concat([
@@ -15,5 +15,10 @@ resource "openstack_compute_instance_v2" "node" {
 
   metadata = {
     groups = "kube_node"
+  }
+
+  lifecycle {
+    # image_id is ForceNew: without this, refreshing the image replaces the whole cluster.
+    ignore_changes = [image_id]
   }
 }
