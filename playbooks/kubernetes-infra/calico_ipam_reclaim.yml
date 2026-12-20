@@ -1,0 +1,168 @@
+---
+# Reclaim Calico IPAM addresses left behind by a rebuilt node.
+#
+# WHY THIS EXISTS (2026-12-20). A node that is destroyed and recreated under the SAME name -- which
+# is what OpenStack does, because the instance is named from its count index -- does not give its
+# Calico addresses back. Each incarnation claims fresh blocks and the old allocations stay, pointing
+# at pods that no longer exist. Calico allows 20 blocks per host, so after enough rebuilds the node
+# hits that ceiling and NO pod with a Calico address can start on it, while the pool itself is
+# nearly empty. On k8s-east-master-1 that was 20 blocks, 1280 addresses, 0 pods using them, and a
+# traefik DaemonSet pod that had been failing to create its sandbox for 92 minutes:
+#
+#     plugin type="calico" failed (add): cannot allocate new block due to per host block limit
+#
+# This will happen on EVERY master replacement, which is why it is a verb and not a one-off command.
+#
+# WHAT IT DOES NOT DO: decide for itself which addresses are leaked. `calicoctl ipam check` works
+# that out -- an address is leaked when IPAM holds it and no workload or node is actually using it
+# -- and `--from-report` releases exactly that set and nothing else. The judgement stays inside the
+# tool that owns the data, which is the difference between a cleanup and a guess.
+#
+#   ansible-playbook calico_ipam_reclaim.yml -e cir_host=k8s-east-master-2
+#   ansible-playbook calico_ipam_reclaim.yml -e cir_host=k8s-east-master-2 -e cir_armed=true
+#
+# Runs FROM a control-plane node, using that node's own admin.conf, so the agent never holds a
+# kubeconfig for the cluster. It is cluster-wide: the report covers every node, not one.
+
+- name: Reclaim leaked Calico IPAM addresses
+  hosts: "{{ cir_host | default('') }}"
+  gather_facts: false
+  become: true
+
+  # Dry run until explicitly armed. The check alone writes nothing, so an unarmed run is safe to
+  # make a habit of -- and the count it prints is the thing worth watching over time.
+  vars:
+    cir_armed: false
+    cir_report: /root/.calico-ipam-report.json
+    cir_env:
+      KUBECONFIG: /etc/kubernetes/admin.conf
+      DATASTORE_TYPE: kubernetes
+
+  tasks:
+    - name: A host must be named
+      ansible.builtin.assert:
+        that: (cir_host | default('')) | length > 0
+        fail_msg: "Set cir_host to a control-plane node to run this from, e.g. -e cir_host=k8s-east-master-2"
+      run_once: true
+      delegate_to: localhost
+      become: false
+
+    - name: This host can drive the cluster
+      ansible.builtin.stat:
+        path: /etc/kubernetes/admin.conf
+      register: cir_admin
+
+    - name: calicoctl is installed
+      ansible.builtin.stat:
+        path: /usr/local/bin/calicoctl
+      register: cir_calicoctl
+
+    - name: Stop unless both are true
+      ansible.builtin.assert:
+        that:
+          - cir_admin.stat.exists
+          - cir_calicoctl.stat.exists
+        fail_msg: >-
+          {{ inventory_hostname }} needs /etc/kubernetes/admin.conf and /usr/local/bin/calicoctl.
+          calicoctl comes from kubespray's `client` tag.
+
+    - name: Ask calicoctl what is leaked
+      ansible.builtin.command:
+        argv: [calicoctl, ipam, check, -o, "{{ cir_report }}"]
+      environment: "{{ cir_env }}"
+      register: cir_check
+      changed_when: false
+      failed_when: false
+
+    # `ipam check` exits non-zero WHEN IT FINDS PROBLEMS, which is the normal case here -- so the
+    # exit code cannot be the test. Parse the counts it prints instead, and fail only if the output
+    # does not contain them at all, which is what a genuinely broken run looks like.
+    - name: Read the counts out of the report
+      ansible.builtin.set_fact:
+        cir_leaked: "{{ (cir_check.stdout | regex_search('Found (\\d+) IPs that are allocated in IPAM but not actually in use', '\\1') | first | default(-1)) | int }}"
+        cir_unallocated: "{{ (cir_check.stdout | regex_search('Found (\\d+) in-use IPs that are in active IP pools but have no corresponding IPAM allocation', '\\1') | first | default(-1)) | int }}"
+
+    - name: The check must have produced counts
+      ansible.builtin.assert:
+        that:
+          - cir_leaked | int >= 0
+          - cir_unallocated | int >= 0
+        fail_msg: "calicoctl ipam check did not report counts. Output: {{ cir_check.stdout_lines | default([]) | join(' / ') }}"
+
+    # An in-use address with no IPAM allocation means the data is inconsistent in the OTHER
+    # direction. Releasing anything in that state risks handing a live address to a second pod, so
+    # this refuses rather than tidies.
+    - name: Refuse to release while in-use addresses are unaccounted for
+      ansible.builtin.assert:
+        that: cir_unallocated | int == 0
+        fail_msg: >-
+          {{ cir_unallocated }} in-use addresses have no IPAM allocation. That is a different fault
+          from a leak and releasing now could duplicate a live address. Investigate first.
+
+    - name: What the check found
+      ansible.builtin.debug:
+        msg: >-
+          {{ cir_leaked }} leaked address(es);
+          {{ 'ARMED -- releasing them now' if cir_armed | bool else 'DRY RUN -- nothing will be released (pass -e cir_armed=true)' }}
+
+    - name: Release them
+      when:
+        - cir_armed | bool
+        - cir_leaked | int > 0
+      block:
+        - name: Release every leaked address the report names
+          ansible.builtin.command:
+            argv: [calicoctl, ipam, release, "--from-report={{ cir_report }}"]
+          environment: "{{ cir_env }}"
+          register: cir_release
+          changed_when: true
+
+        - name: Show what it released
+          ansible.builtin.debug:
+            var: cir_release.stdout_lines
+
+        - name: Ask again, to prove it
+          ansible.builtin.command:
+            argv: [calicoctl, ipam, check, -o, "{{ cir_report }}.after"]
+          environment: "{{ cir_env }}"
+          register: cir_recheck
+          changed_when: false
+          failed_when: false
+
+        - name: Read the new count
+          ansible.builtin.set_fact:
+            cir_leaked_after: "{{ (cir_recheck.stdout | regex_search('Found (\\d+) IPs that are allocated in IPAM but not actually in use', '\\1') | first | default(-1)) | int }}"
+
+        - name: The leak must be gone
+          ansible.builtin.assert:
+            that: cir_leaked_after | int == 0
+            fail_msg: "{{ cir_leaked_after }} leaked address(es) remain after the release; {{ cir_leaked }} before."
+            success_msg: "Leaked addresses: {{ cir_leaked }} -> {{ cir_leaked_after }}."
+
+      always:
+        - name: Remove the reports
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - "{{ cir_report }}"
+            - "{{ cir_report }}.after"
+
+    # Blocks are freed as their last address is released, so this is the number that decides whether
+    # a rebuilt node can host pods again: 20 is Calico's per-host ceiling.
+    - name: Blocks held per node, now
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          kubectl --kubeconfig /etc/kubernetes/admin.conf get blockaffinities -o json
+          | python3 -c "import json,sys;from collections import Counter;
+          c=Counter(i['spec']['node'] for i in json.load(sys.stdin).get('items',[]));
+          print(' '.join('%s=%d' % kv for kv in sorted(c.items())))"
+      args:
+        executable: /bin/bash
+      register: cir_blocks
+      changed_when: false
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: "blocks per node: {{ cir_blocks.stdout | trim }}"
