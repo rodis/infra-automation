@@ -361,7 +361,11 @@ discovery.relabel "dependency" {
   // learned a second time on 2026-12-20.
   rule {
     source_labels = ["__param_target"]
-    regex         = "{{ probe.url | regex_escape }}"
+    // Backslashes are doubled on purpose. regex_escape turns the dots into \. , and Alloy's string
+    // parser rejects that as an unknown escape before the regex engine ever sees it -- caught by
+    // the role's own validate step on the candidate file (2026-12-20), which is what it is for.
+    // Doubling makes the parser emit a single backslash, so the regex matches the URL literally.
+    regex         = "{{ probe.url | regex_escape | replace('\\', '\\\\') }}"
     target_label  = "instance"
     replacement   = "{{ probe.name }}"
   }
