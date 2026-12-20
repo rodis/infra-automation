@@ -33,6 +33,14 @@
   # make a habit of -- and the count it prints is the thing worth watching over time.
   vars:
     cir_armed: false
+    # A live cluster is never at zero leaked addresses. Pods terminate while the check runs, and an
+    # address belonging to a pod that has just gone is leaked by definition until the next pass --
+    # the first armed run released 1278 and the immediate re-check found 16, all of them churn from
+    # n8n and argocd restarting. Demanding zero made a run that did exactly what it was asked for
+    # report failure, which is the same mistake the control-plane join playbook made with
+    # wait-control-plane: judging a successful operation by a post-condition that was never going to
+    # hold on a running cluster. What matters is that the backlog is gone, not that the number is 0.
+    cir_tolerance: 64
     cir_report: /root/.calico-ipam-report.json
     cir_env:
       KUBECONFIG: /etc/kubernetes/admin.conf
@@ -146,11 +154,16 @@
           ansible.builtin.set_fact:
             cir_leaked_after: "{{ (cir_recheck.stdout | regex_search('Found (\\d+) IPs that are allocated in IPAM but not actually in use', '\\1') | first | default(-1)) | int }}"
 
-        - name: The leak must be gone
+        - name: The backlog must be gone, and it must have shrunk
           ansible.builtin.assert:
-            that: cir_leaked_after | int == 0
-            fail_msg: "{{ cir_leaked_after }} leaked address(es) remain after the release; {{ cir_leaked }} before."
-            success_msg: "Leaked addresses: {{ cir_leaked }} -> {{ cir_leaked_after }}."
+            that:
+              - cir_leaked_after | int <= cir_tolerance | int
+              - cir_leaked_after | int < cir_leaked | int
+            fail_msg: >-
+              {{ cir_leaked_after }} leaked address(es) remain ({{ cir_leaked }} before,
+              tolerance {{ cir_tolerance }}). Either the release did not take, or addresses are
+              leaking faster than they are being reclaimed -- look at what is churning pods.
+            success_msg: "Leaked addresses: {{ cir_leaked }} -> {{ cir_leaked_after }} (tolerance {{ cir_tolerance }})."
 
       always:
         - name: Remove the reports
@@ -161,8 +174,12 @@
             - "{{ cir_report }}"
             - "{{ cir_report }}.after"
 
-    # Blocks are freed as their last address is released, so this is the number that decides whether
-    # a rebuilt node can host pods again: 20 is Calico's per-host ceiling.
+    # Releasing addresses does NOT free blocks, which is worth knowing before reading this number:
+    # an emptied block keeps its affinity to the node, so the count below does not drop. On
+    # k8s-east-master-1 it stayed at 20 after 1278 addresses were released, and the node started
+    # hosting pods again anyway -- because Calico allocates happily from an empty block it already
+    # owns. The per-host ceiling only bites when every block is FULL, so the number that matters is
+    # how many of them are empty, which is why both are printed.
     - name: Blocks held per node, now
       ansible.builtin.shell:
         cmd: >-
@@ -171,6 +188,14 @@
           | python3 -c "import json,sys;from collections import Counter;
           c=Counter(i['spec']['node'] for i in json.load(sys.stdin).get('items',[]));
           print(' '.join('%s=%d' % kv for kv in sorted(c.items())))"
+          && kubectl --kubeconfig /etc/kubernetes/admin.conf get ipamblocks -o json
+          | python3 -c "import json,sys;from collections import Counter;
+          e=Counter();f=Counter();
+          [ (e if not [a for a in i['spec'].get('allocations',[]) if a is not None] else f)
+            .update([(i['spec'].get('affinity') or 'none').removeprefix('host:')]
+          ) for i in json.load(sys.stdin).get('items',[]) ];
+          print('empty blocks: ' + (' '.join('%s=%d' % kv for kv in sorted(e.items())) or 'none')
+                + ' | in use: ' + (' '.join('%s=%d' % kv for kv in sorted(f.items())) or 'none'))"
       args:
         executable: /bin/bash
       register: cir_blocks
