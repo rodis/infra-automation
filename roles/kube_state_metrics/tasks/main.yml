@@ -24,6 +24,37 @@
   when: ksm_is_control_plane | bool
   block:
 
+    # Ask the cluster, the same way this role finds the control plane. Naming a kind whose CRD is
+    # absent makes kube-state-metrics log a discovery error on every resync, so the reconciler block
+    # is grafted on only where the operator is actually installed.
+    - name: Does this cluster run the reconciler
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - --kubeconfig=/etc/kubernetes/admin.conf
+          - get
+          - crd
+          - "{{ ksm_reconciler_crd }}"
+      register: ksm_recon_crd
+      failed_when: false
+      changed_when: false
+      check_mode: false
+
+    - name: Decide which custom resources to export
+      ansible.builtin.set_fact:
+        ksm_has_reconciler: "{{ ksm_recon_crd.rc == 0 }}"
+        ksm_crs_effective: >-
+          {{ ksm_custom_resource_state
+             | combine({'spec': {'resources':
+                 ksm_custom_resource_state.spec.resources
+                 + (ksm_reconciler_crs if ksm_recon_crd.rc == 0 else [])}}, recursive=True) }}
+
+    - name: Report whether the reconciler is graded here
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}: reconciler custom resources
+          {{ 'YES (' ~ (ksm_reconciler_crs | length) ~ ' kinds)' if ksm_has_reconciler else 'no (CRD absent)' }}
+
     # The manifest is applied FROM the node, using the node's own admin.conf. The agent therefore
     # never holds a kubeconfig for this cluster and there is no credential to store, rotate or
     # leak -- the authority stays where it already was.

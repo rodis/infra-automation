@@ -86,3 +86,78 @@ ksm_custom_resource_state:
             each:
               type: Gauge
               gauge: {path: [status, conditions], labelsFromPath: {type: [type]}, valueFrom: [status]}
+
+# RECONCILER (2026-12-20). The aware-reconciler operator states its own health in the status block
+# of three custom resources, and nothing was reading it: the operator could be Running with every
+# probe green while its timers had stopped, which is the failure that actually matters -- a sweep
+# that does not run looks exactly like a sweep with nothing to do.
+#
+# Added here rather than as app metrics because the operator already publishes the right numbers,
+# as object state, for the same reason platform-healthy reads cert-manager this way: the status of
+# a declared object IS the health signal, and it survives the pod that wrote it.
+#
+# Only grafted on where the CRD exists (see tasks/main.yml) -- south has no reconciler, and naming a
+# missing kind in this config makes kube-state-metrics log an error on every resync.
+ksm_reconciler_crd: tasksweeps.aware.rods.me
+ksm_reconciler_crs:
+  - groupVersionKind: {group: aware.rods.me, version: v1, kind: TaskSweep}
+    labelsFromPath: {name: [metadata, name], namespace: [metadata, namespace]}
+    metrics:
+      - name: tasksweep_last_sweep
+        help: "aware-reconciler TaskSweep status.lastSweep as a Unix timestamp"
+        each:
+          type: Gauge
+          gauge: {path: [status], valueFrom: [lastSweep]}
+      - name: tasksweep_phase
+        help: "aware-reconciler TaskSweep phase (1 marks the current one)"
+        each:
+          type: StateSet
+          stateSet:
+            labelName: phase
+            path: [status]
+            valueFrom: [phase]
+            list: [InSync, Drifted, Failed, Unknown]
+      - name: tasksweep_to_close
+        help: "aware-reconciler TaskSweep tasks the next sweep would close"
+        each:
+          type: Gauge
+          gauge: {path: [status], valueFrom: [toClose]}
+  - groupVersionKind: {group: aware.rods.me, version: v1, kind: Process}
+    labelsFromPath: {name: [metadata, name], namespace: [metadata, namespace]}
+    metrics:
+      - name: process_last_pass
+        help: "aware-reconciler Process status.lastPass as a Unix timestamp"
+        each:
+          type: Gauge
+          gauge: {path: [status], valueFrom: [lastPass]}
+      - name: process_phase
+        help: "aware-reconciler Process phase (1 marks the current one)"
+        each:
+          type: StateSet
+          stateSet:
+            labelName: phase
+            path: [status]
+            valueFrom: [phase]
+            list: [Idle, Open, Advancing, Failed, Unknown]
+  - groupVersionKind: {group: aware.rods.me, version: v1, kind: SenderPurge}
+    labelsFromPath: {name: [metadata, name], namespace: [metadata, namespace]}
+    metrics:
+      - name: senderpurge_last_pass
+        help: "aware-reconciler SenderPurge status.lastPass as a Unix timestamp"
+        each:
+          type: Gauge
+          gauge: {path: [status], valueFrom: [lastPass]}
+      - name: senderpurge_phase
+        help: "aware-reconciler SenderPurge phase (1 marks the current one)"
+        each:
+          type: StateSet
+          stateSet:
+            labelName: phase
+            path: [status]
+            valueFrom: [phase]
+            list: [Clean, Due, Failed, Unknown]
+      - name: senderpurge_refused
+        help: "aware-reconciler SenderPurge messages the last pass refused to trash"
+        each:
+          type: Gauge
+          gauge: {path: [status], valueFrom: [refused]}
