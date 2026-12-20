@@ -326,7 +326,10 @@ prometheus.relabel "etcd_keep" {
 // Labelled instance=<name>, job="dependency": the series is about the ENDPOINT, not about whichever
 // control plane happened to ask. Same reasoning as kube-state-metrics' cluster label.
 prometheus.exporter.blackbox "dependency" {
-  config = "{ modules: { health: { prober: http, timeout: 10s, http: { valid_status_codes: [200], fail_if_not_matches_regexp: [] } } } }"
+  // Exactly the shape the apiserver probe above uses. The first version of this line carried
+  // fail_if_not_matches_regexp, which the blackbox exporter does not know: it passed `alloy
+  // validate` and then failed at component construction, which took the collector down.
+  config = "{ modules: { health: { prober: http, timeout: 10s, http: { valid_status_codes: [200] } } } }"
 {% for probe in alloy_http_probes %}
 
   target {

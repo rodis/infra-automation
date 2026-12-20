@@ -380,6 +380,24 @@
     failed_when: alloy_validate.rc != 0
     check_mode: false
 
+  # Validation is necessary and NOT sufficient. `alloy validate` checks syntax and the component
+  # graph; it does not construct the components. On 2026-12-20 a blackbox module with a field the
+  # exporter does not know passed validation and then failed at build time with "Failed to build
+  # component", so the promoted config was one Alloy could not load -- and the host went dark in
+  # exactly the way the candidate-file dance was added to prevent on 2026-08-23. Keeping the
+  # running config means that failure is recoverable on the spot instead of by hand.
+  - name: Keep the configuration Alloy is running, to roll back to
+    ansible.builtin.copy:
+      src: /etc/alloy/config.alloy
+      dest: /etc/alloy/config.alloy.last-good
+      remote_src: true
+      owner: root
+      group: alloy
+      mode: "0640"
+    failed_when: false
+    changed_when: false
+    check_mode: false
+
   - name: Install the validated configuration
     ansible.builtin.copy:
       src: /etc/alloy/config.alloy.candidate
@@ -429,6 +447,53 @@
     delegate_to: localhost
     become: false
     run_once: true
+
+  # Before asking whether Alloy is SHIPPING, ask whether it is running at all -- and if it is not,
+  # put back the config that was. A collector that will not start reports nothing about anything,
+  # which is the one failure a monitoring role must never leave behind.
+  - name: Is Alloy running on the new configuration
+    ansible.builtin.command: systemctl is-active alloy
+    register: alloy_active
+    failed_when: false
+    changed_when: false
+    check_mode: false
+
+  - name: Roll back, because the new configuration would not load
+    when: alloy_active.stdout | trim != "active"
+    block:
+      - name: Ask Alloy why
+        ansible.builtin.shell:
+          cmd: >-
+            set -o pipefail;
+            journalctl -u alloy -n 60 --no-pager
+            | grep -E 'Failed to build component|^Error:|level=error' | tail -3
+        args:
+          executable: /bin/bash
+        register: alloy_why
+        failed_when: false
+        changed_when: false
+
+      - name: Put the previous configuration back
+        ansible.builtin.copy:
+          src: /etc/alloy/config.alloy.last-good
+          dest: /etc/alloy/config.alloy
+          remote_src: true
+          owner: root
+          group: alloy
+          mode: "0640"
+
+      - name: Start Alloy on the configuration that worked
+        ansible.builtin.systemd:
+          name: alloy
+          state: restarted
+          daemon_reload: true
+
+      - name: Fail with what Alloy said
+        ansible.builtin.fail:
+          msg: >-
+            Alloy would not load the new configuration; the previous one has been restored and the
+            collector is running on it. Alloy said:
+            {{ alloy_why.stdout | default('(nothing in the journal)') | trim }}
 
   - name: Read Alloy's own view of its health
     ansible.builtin.command: systemctl is-active alloy
