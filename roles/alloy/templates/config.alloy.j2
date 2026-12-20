@@ -353,6 +353,19 @@ discovery.relabel "dependency" {
     target_label = "job"
     replacement  = "dependency"
   }
+{% for probe in alloy_http_probes %}
+  // instance, per probe, keyed on the URL. Without this the series arrive as
+  // instance="prometheus.exporter.blackbox.dependency" -- the component's own path -- and a reader
+  // asking for instance="n8n" gets "no data", which looks exactly like an endpoint that cannot be
+  // probed. Setting job alone was not enough; this is the same lesson as the apiserver probe,
+  // learned a second time on 2026-12-20.
+  rule {
+    source_labels = ["__param_target"]
+    regex         = "{{ probe.url | regex_escape }}"
+    target_label  = "instance"
+    replacement   = "{{ probe.name }}"
+  }
+{% endfor %}
 }
 
 prometheus.scrape "dependency" {
