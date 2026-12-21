@@ -6,7 +6,8 @@
 # longer configured with. Doing this deliberately, before kubespray, is much better than
 # discovering it mid-install or leaving nodes to be rebooted at some unrelated later moment.
 #
-# Idempotent: on a machine that does not need a reboot this changes nothing.
+# Idempotent: on a machine that does not need a reboot this changes nothing, unless the caller
+# sets reboot_force (see below).
 
 - name: Reboot machines that require it
   hosts: all
@@ -22,7 +23,35 @@
   # when serial is evaluated.
   serial: "{{ reboot_serial | default(1) }}"
 
+  vars:
+    # Some faults are cleared only by a reboot and are recorded by no package. They live in kernel
+    # runtime state, so nothing on disk is wrong and no amount of reconfiguring touches them. The
+    # case this was written for (2026-12-21): a rebuilt master had leaked 1599 CNI hostPort DNAT
+    # rules from failed pod sandboxes, each pointing at a pod that no longer existed, which
+    # blackholed port 443 on that node. /var/run/reboot-required said nothing, correctly.
+    #
+    # Forcing is refused unless the caller names a limit. "Reboot every machine that does not need
+    # it" is never anyone's intent, and the caller who forgot a limit is exactly the caller who
+    # should not get a whole-estate reboot.
+    reboot_force: false
+    reboot_reason: "Forced reboot: kernel runtime state that no package upgrade records"
+
   tasks:
+    - name: Forcing a reboot requires a limit
+      ansible.builtin.assert:
+        that:
+          - ansible_limit is defined
+          - ansible_limit | length > 0
+        fail_msg: >-
+          reboot_force is set but no limit was given, so this would reboot every machine the
+          inventory contains. Name the machines: in AWX put them in LIMIT, on the command line
+          pass --limit.
+        success_msg: "Forced reboot, limited to: {{ ansible_limit }}"
+      when: reboot_force | bool
+      run_once: true
+      delegate_to: localhost
+      become: false
+
     - name: Check whether a reboot is required
       ansible.builtin.stat:
         path: /var/run/reboot-required
@@ -40,9 +69,33 @@
         msg: "{{ inventory_hostname }} needs a reboot for: {{ reboot_pkgs.stdout_lines | default(['(unrecorded)']) }}"
       when: reboot_required.stat.exists
 
+    - name: Say why this machine is being rebooted anyway
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }} does not carry Debian's reboot flag; rebooting because the
+          caller asked for it. {{ reboot_reason }}
+      when: reboot_force | bool and not reboot_required.stat.exists
+
     - name: Reboot and wait for the machine to return
       ansible.builtin.reboot:
         reboot_timeout: 600
         post_reboot_delay: 15
-        msg: "Rebooting after package upgrade, before kubespray"
-      when: reboot_required.stat.exists
+        msg: >-
+          {{ reboot_reason if (reboot_force | bool and not reboot_required.stat.exists)
+             else 'Rebooting after package upgrade, before kubespray' }}
+      when: reboot_required.stat.exists or (reboot_force | bool)
+
+    # A machine that answers Ansible again is not yet a machine that is doing its job. This says
+    # how long it has been up, so the caller can see the reboot actually happened rather than
+    # inferring it from a task that reported "changed".
+    - name: Report what came back
+      ansible.builtin.command: uptime -p
+      register: reboot_uptime
+      changed_when: false
+      failed_when: false
+      when: reboot_required.stat.exists or (reboot_force | bool)
+
+    - name: Show it
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} is back, {{ reboot_uptime.stdout | default('(uptime unavailable)') | trim }}"
+      when: reboot_required.stat.exists or (reboot_force | bool)
