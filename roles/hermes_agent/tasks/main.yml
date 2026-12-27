@@ -398,6 +398,12 @@
     ansible.builtin.include_tasks: mcp_reconciler.yml
     when: hermes_mcp_reconciler_enabled | bool
 
+  # After the reader, because it runs from the reader's checkout and virtualenv. Its own flag,
+  # default false, and NOT implied by the key being present — see the defaults.
+  - name: Register the cleaning timesheet's MCP write tool
+    ansible.builtin.include_tasks: mcp_timesheet.yml
+    when: hermes_mcp_timesheet_enabled | bool
+
   - name: Register the reconciler's webhook routes
     ansible.builtin.include_tasks: webhook_routes.yml
     when:

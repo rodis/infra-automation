@@ -1,0 +1,15 @@
+#!/bin/sh
+{{ ansible_managed | comment }}
+# Launcher for the cleaning-timesheet MCP write tool.
+#
+# Same shape as the reader's, for the same reason: the service-account key lives in a 0600 file
+# instead of in config.yaml. A separate launcher and a separate env file, so the reader's process
+# never holds the Google key and this one never holds the database DSN.
+#
+# `exec` so the gateway's child IS the server: no shell left holding the pipe, and a kill reaches
+# the process that owns the stdio the MCP protocol runs over.
+set -eu
+set -a
+. {{ hermes_mcp_timesheet_env }}
+set +a
+exec {{ hermes_mcp_timesheet_entrypoint }} "$@"

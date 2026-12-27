@@ -1,0 +1,248 @@
+---
+# The cleaning timesheet's WRITE tool — the first way the agent changes anything outside itself.
+#
+# `mcp_reconciler.yml` gives the agent eyes on a process. This gives it one hand, and a small one:
+# `record_cleaning_hours(date, hours)` writes a number into one empty cell of the owner's
+# spreadsheet and refuses everything else (not an expected date, no row, cell already filled, not
+# a number in range). Those refusals live in aware-reconciler; what lives HERE is whether the tool
+# exists on this host at all, and with which credential.
+#
+# A SECOND SERVER, registered under its own name and its own flag. The reader's claim to be
+# read-only rests on what its process can reach — a SELECT-only DSN and no Google key — and adding
+# a write tool to it would make that claim a matter of reading code again.
+#
+# IT INSTALLS NOTHING. The checkout and the virtualenv are the reader's (`mcp_reconciler.yml` runs
+# first), so one commit serves both servers and they cannot disagree about what a timesheet is.
+# The price is an ordering rule: `hermes_mcp_reconciler_ref` must already contain the entry point.
+# That is checked below rather than assumed, because the failure otherwise is an MCP server that
+# registers cleanly and cannot start.
+
+- name: Refuse the write tool without the reader's checkout
+  ansible.builtin.assert:
+    that: hermes_mcp_reconciler_enabled | bool
+    fail_msg: >-
+      hermes_mcp_timesheet_enabled needs hermes_mcp_reconciler_enabled: the timesheet tool runs
+      from the checkout and virtualenv the reader's tasks build, and installs neither itself.
+    quiet: true
+  run_once: true
+
+- name: Refuse a write tool with no Google key
+  ansible.builtin.assert:
+    that: hermes_mcp_timesheet_sa_json | length > 0
+    fail_msg: >-
+      GOOGLE_SHEETS_SA_JSON is not set. It comes from the AWX credential on the job template.
+      Without it the server starts and every call fails, which the owner meets as the agent
+      saying it could not record the hours — after they have already answered.
+    quiet: true
+  no_log: true
+  run_once: true
+
+- name: Refuse a write tool that does not know which spreadsheet
+  ansible.builtin.assert:
+    that: hermes_mcp_timesheet_spreadsheet_id | string | trim | length > 0
+    fail_msg: >-
+      CLEANING_SPREADSHEET_ID is not set. It comes from the same AWX credential as the key; it is
+      not in this repo or in aware-reconciler because both are public.
+    quiet: true
+  no_log: true
+  run_once: true
+
+# --- the code this host actually has -------------------------------------------------------
+#
+# Three things the reader's install is expected to have left behind. Each is a separate check with
+# its own message, because they have three different fixes and "the probe failed" names none.
+
+- name: Look for the timesheet entry point
+  ansible.builtin.stat:
+    path: "{{ hermes_mcp_timesheet_entrypoint }}"
+  register: hermes_mcp_timesheet_bin
+
+- name: Refuse a checkout that predates the timesheet tool
+  ansible.builtin.assert:
+    that: hermes_mcp_timesheet_bin.stat.exists
+    fail_msg: >-
+      {{ hermes_mcp_timesheet_entrypoint }} does not exist. The checkout is at
+      {{ hermes_mcp_checkout.after | default('an unknown commit') }} (ref
+      {{ hermes_mcp_reconciler_ref }}), which has no `reconciler-timesheet-mcp` console script.
+      Point hermes_mcp_reconciler_ref at a commit that contains it — the aware-reconciler change
+      merges first, and this flag is turned on after.
+    quiet: true
+
+- name: Look for the timesheet's configuration in the checkout
+  ansible.builtin.stat:
+    path: "{{ hermes_mcp_timesheet_config }}"
+  register: hermes_mcp_timesheet_object
+
+- name: Refuse a tool with no configuration to read
+  ansible.builtin.assert:
+    that: hermes_mcp_timesheet_object.stat.exists
+    fail_msg: >-
+      {{ hermes_mcp_timesheet_config }} is not in the checkout. The tool reads work days, the
+      timezone and the header names from the object the operator applies; without it there is no
+      set of expected dates, so it would refuse every date it is given.
+    quiet: true
+
+# RS256 is the one thing the reconciler cannot do with the standard library, so `google-auth` is
+# its one new dependency, and it is imported lazily — a venv without it installs, registers and
+# lists its tools, and fails on the first real call.
+#
+# PLACEHOLDER: how aware-reconciler declares it (a plain dependency, or an extra this role must
+# name at install time) had not been given when this was drafted. If it is an extra, the install
+# in `mcp_reconciler.yml` needs to name it; this check is what will say so.
+- name: Check the virtualenv can sign a service-account token
+  ansible.builtin.command:
+    cmd: "{{ hermes_mcp_reconciler_venv }}/bin/python -c 'import google.auth, cryptography'"
+  become: true
+  become_user: "{{ hermes_user }}"
+  register: hermes_mcp_timesheet_auth
+  changed_when: false
+  failed_when: false
+
+- name: Refuse a virtualenv without google-auth
+  ansible.builtin.assert:
+    that: hermes_mcp_timesheet_auth.rc == 0
+    fail_msg: >-
+      The MCP virtualenv cannot import google.auth, so the tool would list itself and then fail
+      on the first write. {{ (hermes_mcp_timesheet_auth.stderr | default(''))[-300:] }}
+    quiet: true
+
+# --- credential and launcher ---------------------------------------------------------------
+
+- name: Write the write tool's environment
+  ansible.builtin.template:
+    src: mcp_timesheet.env.j2
+    dest: "{{ hermes_mcp_timesheet_env }}"
+    owner: "{{ hermes_user }}"
+    group: "{{ hermes_group }}"
+    mode: "0600"
+  no_log: true
+  notify: Restart hermes gateway
+
+# The file is SOURCED by a shell and carries a JSON document with a PEM key inside it, which is
+# two layers of quoting that can each be wrong while the template still renders. So read it back
+# the way the launcher will and check the key is still JSON with the fields a service account
+# has. Prints a verdict and never a value.
+- name: Read the key back the way the launcher will
+  ansible.builtin.shell:
+    cmd: |
+      set -eu
+      set -a
+      . {{ hermes_mcp_timesheet_env | quote }}
+      set +a
+      python3 -c '
+      import json, os
+      try:
+          key = json.loads(os.environ["GOOGLE_SHEETS_SA_JSON"])
+      except Exception as exc:
+          print("NOT JSON: " + type(exc).__name__)
+      else:
+          missing = [f for f in ("client_email", "private_key", "token_uri") if not key.get(f)]
+          print("MISSING " + " ".join(missing) if missing else "OK")
+      '
+    executable: /bin/sh
+  become: true
+  become_user: "{{ hermes_user }}"
+  register: hermes_mcp_timesheet_key_check
+  changed_when: false
+  failed_when: false
+
+- name: Refuse a key that did not survive the env file
+  ansible.builtin.assert:
+    that: hermes_mcp_timesheet_key_check.stdout | trim == "OK"
+    fail_msg: >-
+      GOOGLE_SHEETS_SA_JSON read back from {{ hermes_mcp_timesheet_env }} is not a usable
+      service-account key: {{ hermes_mcp_timesheet_key_check.stdout | trim | default('no output', true) }}
+      {{ (hermes_mcp_timesheet_key_check.stderr | default(''))[-200:] }}
+      Paste the key file's whole contents into the AWX credential, unmodified.
+    quiet: true
+
+- name: Install the write tool's launcher
+  ansible.builtin.template:
+    src: mcp_timesheet.sh.j2
+    dest: "{{ hermes_mcp_timesheet_launcher }}"
+    owner: "{{ hermes_user }}"
+    group: "{{ hermes_group }}"
+    mode: "0750"
+  notify: Restart hermes gateway
+
+# --- registration, converged rather than assumed ------------------------------------------
+#
+# Same three steps as the reader, and the same stdin-and-timeout on every CLI call: `mcp remove`
+# and `mcp add` both prompt, and a prompt nobody can answer hangs a job on zero CPU.
+- name: Read the write tool's current registration
+  ansible.builtin.command:
+    cmd: "timeout 60 {{ hermes_cli }} mcp get {{ hermes_mcp_timesheet_name | quote }}"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  register: hermes_mcp_timesheet_registered
+  changed_when: false
+  failed_when: false
+
+- name: Drop a write-tool registration that points somewhere else
+  ansible.builtin.command:
+    cmd: "timeout 60 {{ hermes_cli }} mcp remove {{ hermes_mcp_timesheet_name | quote }}"
+    stdin: "y"
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  when:
+    - hermes_mcp_timesheet_registered.rc == 0
+    - hermes_mcp_timesheet_launcher not in (hermes_mcp_timesheet_registered.stdout | default(''))
+  notify: Restart hermes gateway
+
+- name: Register the write tool
+  ansible.builtin.command:
+    cmd: >-
+      timeout 60 {{ hermes_cli }} mcp add {{ hermes_mcp_timesheet_name | quote }}
+      -- {{ hermes_mcp_timesheet_launcher | quote }}
+    stdin: "y"
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  when: >-
+    hermes_mcp_timesheet_registered.rc != 0
+    or hermes_mcp_timesheet_launcher not in (hermes_mcp_timesheet_registered.stdout | default(''))
+  notify: Restart hermes gateway
+
+# --- prove it answers ----------------------------------------------------------------------
+#
+# Listing tools proves the launcher, the env file and the entry point. It does NOT prove Google
+# accepts the key or that the spreadsheet is shared with the account — nothing here calls Google,
+# on purpose: the only honest end-to-end check is a write, and a role run must never write the
+# owner's sheet. `get_cleaning_timesheet` from a conversation is the first real read.
+- name: Probe the write tool
+  ansible.builtin.command:
+    cmd: "timeout 120 {{ hermes_cli }} mcp get {{ hermes_mcp_timesheet_name | quote }} --probe"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  register: hermes_mcp_timesheet_probe
+  changed_when: false
+  failed_when: false
+
+- name: Refuse a write tool that does not answer
+  ansible.builtin.assert:
+    that:
+      - hermes_mcp_timesheet_probe.rc == 0
+      - "'record_cleaning_hours' in (hermes_mcp_timesheet_probe.stdout | default(''))"
+      - "'get_cleaning_timesheet' in (hermes_mcp_timesheet_probe.stdout | default(''))"
+    fail_msg: >-
+      The timesheet MCP server did not list both of its tools.
+      {{ (hermes_mcp_timesheet_probe.stdout | default(''))[:400] }}
+      {{ (hermes_mcp_timesheet_probe.stderr | default(''))[:400] }}
+    quiet: true
+
+- name: Report the write tool
+  ansible.builtin.debug:
+    msg: >-
+      MCP server "{{ hermes_mcp_timesheet_name }}" -> {{ hermes_mcp_timesheet_launcher }}
+      (aware-reconciler {{ hermes_mcp_checkout.after | default('unknown') }}, config
+      {{ hermes_mcp_timesheet_config }}) — tools listed. THE AGENT CAN NOW WRITE THE HOURS CELL.
+      Google access itself is unproven until the first get_cleaning_timesheet.

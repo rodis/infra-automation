@@ -243,6 +243,42 @@ hermes_mcp_reconciler_launcher: "{{ hermes_mcp_reconciler_root }}/reconciler-mcp
 hermes_mcp_reconciler_expect_user: rods_recon_ro
 hermes_mcp_reconciler_dsn: "{{ lookup('env', 'RECONCILER_MYSQL_DSN') }}"
 
+# --- THE CLEANING TIMESHEET'S WRITE TOOL ---------------------------------------------------
+#
+# The first tool through which the agent WRITES anything: `record_cleaning_hours` puts one number
+# in one cell of the owner's spreadsheet. A second MCP server (`reconciler-timesheet-mcp`), not a
+# tool added to the reader above — the reader stays read-only by construction, and this one is a
+# separate process with a separate credential under a separate flag.
+#
+# OFF BY DEFAULT, AND NOT INFERRED FROM THE KEY'S PRESENCE. The reader, Telegram and the model
+# are each switched on by their credential existing. This is deliberately different: the plan
+# deploys the controller in dry run with this tool off for a week, with the key already in
+# place, so "the credential is there" must not mean "the agent may write". Until this is true
+# the agent cannot write the sheet whatever the owner types.
+hermes_mcp_timesheet_enabled: false
+hermes_mcp_timesheet_name: timesheet
+
+# It reuses the reader's checkout and virtualenv — same repo, same commit, one install — so it
+# needs `hermes_mcp_reconciler_enabled` and a `hermes_mcp_reconciler_ref` that already contains
+# the entry point. The role checks both rather than assuming them.
+hermes_mcp_timesheet_entrypoint: "{{ hermes_mcp_reconciler_venv }}/bin/reconciler-timesheet-mcp"
+hermes_mcp_timesheet_env: "{{ hermes_mcp_reconciler_root }}/timesheet.env"
+hermes_mcp_timesheet_launcher: "{{ hermes_mcp_reconciler_root }}/reconciler-timesheet-mcp"
+
+# The tool reads its configuration — work days, timezone, header names — from the SAME object
+# the operator applies, in the checkout. One authored copy; no second config here to drift.
+hermes_mcp_timesheet_config: >-
+  {{ hermes_mcp_reconciler_checkout }}/deploy/operator/cleaningtimesheet-home.yml
+# PLACEHOLDER — the name the tool reads that path from is aware-reconciler's to choose and had
+# not been given when this was drafted. Do not enable the tool until it is confirmed.
+hermes_mcp_timesheet_config_env: CLEANING_TIMESHEET_CONFIG
+
+# The service-account key (a JSON document) and the spreadsheet id, both from the AWX credential.
+# The id is not a secret in the usual sense, but both repos involved are public and it names the
+# owner's private file, so it travels with the key and is never written here.
+hermes_mcp_timesheet_sa_json: "{{ lookup('env', 'GOOGLE_SHEETS_SA_JSON') }}"
+hermes_mcp_timesheet_spreadsheet_id: "{{ lookup('env', 'CLEANING_SPREADSHEET_ID') }}"
+
 # --- the routes the RECONCILER posts to ----------------------------------------------------
 #
 # The MCP reader above is how the agent LOOKS at a process; these are how a process REACHES the

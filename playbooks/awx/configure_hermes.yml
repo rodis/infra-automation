@@ -57,6 +57,8 @@
     hermes_telegram_credential_name: "Hermes Agent Telegram bot"
     hermes_db_credential_type_name: "Reconciler Database"
     hermes_db_credential_name: "Reconciler read-only DSN"
+    hermes_timesheet_credential_type_name: "Cleaning Timesheet"
+    hermes_timesheet_credential_name: "Cleaning timesheet Google key"
     hermes_template_name: "General: Hermes: Install"
     hermes_organization: Default
 
@@ -142,6 +144,23 @@
     hermes_telegram_bot_token: "{{ lookup('env', 'HERMES_TELEGRAM_BOT_TOKEN') }}"
     hermes_mcp_reconciler_dsn: "{{ lookup('env', 'RECONCILER_MYSQL_DSN') }}"
 
+    # --- the cleaning timesheet's write tool ------------------------------------------------
+    #
+    # TWO switches, and they are separate on purpose. The CREDENTIAL is registered when the key
+    # is present, like every other one here. The TOOL is not: the plan runs the controller in dry
+    # run for a week with the key in place and the tool off, so "the key exists" must not mean
+    # "the agent may write the owner's sheet". Turning it on is a deliberate re-run:
+    #
+    #   ... configure_hermes.yml -e hermes_mcp_timesheet_enabled=true
+    #
+    # and it shows up in the template's extra_vars and in this play's last line, not in an
+    # inference somebody has to reconstruct.
+    hermes_mcp_timesheet_enabled: false
+    hermes_timesheet_sa_json: "{{ lookup('env', 'GOOGLE_SHEETS_SA_JSON') }}"
+    hermes_timesheet_spreadsheet_id: "{{ lookup('env', 'CLEANING_SPREADSHEET_ID') | trim }}"
+    hermes_timesheet_credential_present: >-
+      {{ (hermes_timesheet_sa_json | default('', true)) | length > 0 }}
+
   tasks:
     # Fail before creating half the objects. A partial run leaves AWX holding an inventory and a
     # host with no credential, which looks configured and cannot launch.
@@ -194,6 +213,23 @@
           Pass -e 'hermes_telegram_allowed_users=[<numeric id>]'.
         quiet: true
       when: hermes_telegram_enabled | bool
+
+    # The role asserts each of these on the host too. Here as well, for the same reason as the
+    # Telegram allow-list above: this play writes the flag into the template, and a template
+    # that says "write tool on" with no key attached fails only when somebody launches it.
+    - name: Refuse to turn the timesheet tool on without what it needs
+      ansible.builtin.assert:
+        that:
+          - hermes_timesheet_credential_present | bool
+          - hermes_timesheet_spreadsheet_id | length > 0
+          - hermes_mcp_reconciler_enabled | bool
+        fail_msg: >-
+          hermes_mcp_timesheet_enabled is true, but GOOGLE_SHEETS_SA_JSON or
+          CLEANING_SPREADSHEET_ID is missing from the environment, or the reconciler reader is
+          off (no RECONCILER_MYSQL_DSN) — the write tool runs from the reader's checkout.
+        quiet: true
+      no_log: true
+      when: hermes_mcp_timesheet_enabled | bool
 
     # --- inventory and host ---------------------------------------------------------------
 
@@ -384,6 +420,54 @@
       no_log: true
       when: hermes_mcp_reconciler_enabled | bool
 
+    # A FIFTH type, and the first that lets the agent WRITE something. Key and spreadsheet id in
+    # one credential because neither is any use without the other and they are replaced together
+    # — unlike the model key and the webhook secret, which job 7918 taught us to split. The id is
+    # a secret field although it grants nothing: this repo is public and it names a private file.
+    - name: Credential type for the cleaning timesheet
+      awx.awx.credential_type:
+        name: "{{ hermes_timesheet_credential_type_name }}"
+        kind: cloud
+        description: >-
+          Google service-account key and spreadsheet id for the cleaning timesheet's MCP write
+          tool, injected as env vars. The account is shared on that one spreadsheet as Editor.
+        inputs:
+          fields:
+            - id: google_sheets_sa_json
+              type: string
+              label: Service-account key (the JSON file's whole contents)
+              secret: true
+              multiline: true
+            - id: cleaning_spreadsheet_id
+              type: string
+              label: Spreadsheet id
+              secret: true
+          required:
+            - google_sheets_sa_json
+            - cleaning_spreadsheet_id
+        injectors:
+          env:
+            GOOGLE_SHEETS_SA_JSON: "{{ '{{ google_sheets_sa_json }}' }}"
+            CLEANING_SPREADSHEET_ID: "{{ '{{ cleaning_spreadsheet_id }}' }}"
+        state: present
+      when: hermes_timesheet_credential_present | bool
+
+    # `to_json` when Ansible has already parsed the key: a value that looks like JSON reaches a
+    # task as a dict, and AWX would then store a Python repr the tool cannot read.
+    - name: Credential holding the cleaning timesheet's Google key
+      awx.awx.credential:
+        name: "{{ hermes_timesheet_credential_name }}"
+        organization: "{{ hermes_organization }}"
+        credential_type: "{{ hermes_timesheet_credential_type_name }}"
+        inputs:
+          google_sheets_sa_json: >-
+            {{ hermes_timesheet_sa_json if hermes_timesheet_sa_json is string
+               else hermes_timesheet_sa_json | to_json }}
+          cleaning_spreadsheet_id: "{{ hermes_timesheet_spreadsheet_id }}"
+        state: present
+      no_log: true
+      when: hermes_timesheet_credential_present | bool
+
     # --- the template -------------------------------------------------------------------------
 
     # Inventory is BOUND here rather than prompted. Almost every template in this AWX has
@@ -401,7 +485,8 @@
         credentials: "{{ [hermes_machine_credential_name, hermes_webhook_credential_name]
                           + ([] if (hermes_staged_install | bool) else [hermes_model_credential_name])
                           + ([hermes_telegram_credential_name] if (hermes_telegram_enabled | bool) else [])
-                          + ([hermes_db_credential_name] if (hermes_mcp_reconciler_enabled | bool) else []) }}"
+                          + ([hermes_db_credential_name] if (hermes_mcp_reconciler_enabled | bool) else [])
+                          + ([hermes_timesheet_credential_name] if (hermes_timesheet_credential_present | bool) else []) }}"
         extra_vars:
           hermes_hosts: "{{ hermes_host_group }}"
           hermes_webhook_allow_from: "{{ hermes_webhook_allow_from }}"
@@ -417,6 +502,8 @@
           hermes_webhook_routes_enabled: "{{ hermes_telegram_enabled | bool }}"
           hermes_mcp_reconciler_enabled: "{{ hermes_mcp_reconciler_enabled | bool }}"
           hermes_mcp_reconciler_ref: "{{ hermes_mcp_reconciler_ref }}"
+          # Explicit, never inferred from the credential — see the vars above.
+          hermes_mcp_timesheet_enabled: "{{ hermes_mcp_timesheet_enabled | bool }}"
         become_enabled: true
         ask_variables_on_launch: true    # so an upgrade run can pass -e hermes_update=true
         state: present
@@ -440,3 +527,9 @@
              if (hermes_mcp_reconciler_enabled | bool)
              else 'Reconciler reader OFF: no RECONCILER_MYSQL_DSN, so the agent can talk but cannot
                    answer anything about a process.' }}
+          {{ 'Timesheet write tool ON: the agent can write the hours cell.'
+             if (hermes_mcp_timesheet_enabled | bool)
+             else ('Timesheet write tool OFF' ~
+                   (' (key registered; turn on with -e hermes_mcp_timesheet_enabled=true).'
+                    if (hermes_timesheet_credential_present | bool)
+                    else ': no GOOGLE_SHEETS_SA_JSON, so no credential either.')) }}
