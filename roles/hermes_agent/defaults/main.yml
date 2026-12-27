@@ -269,11 +269,13 @@ hermes_mcp_timesheet_launcher: "{{ hermes_mcp_reconciler_root }}/reconciler-time
 # the operator applies, in the checkout. One authored copy; no second config here to drift.
 hermes_mcp_timesheet_config: >-
   {{ hermes_mcp_reconciler_checkout }}/deploy/operator/cleaningtimesheet-home.yml
-# PLACEHOLDER — the name the tool reads that path from is aware-reconciler's to choose and had
-# not been given when this was drafted. Do not enable the tool until it is confirmed.
-hermes_mcp_timesheet_config_env: CLEANING_TIMESHEET_CONFIG
+# Written to the tool's env file as CLEANING_TIMESHEET_OBJECT — set explicitly, an absolute path,
+# for the reason RECONCILER_PROCESSES_DIR is: nothing should depend on how the package was
+# installed.
 
-# The service-account key (a JSON document) and the spreadsheet id, both from the AWX credential.
+# The service-account key and the spreadsheet id, both from the AWX credential. The tool accepts
+# the key as the raw JSON document or as single-line base64 of it, told apart by the first
+# character; the role passes through whichever it is given and checks it either way.
 # The id is not a secret in the usual sense, but both repos involved are public and it names the
 # owner's private file, so it travels with the key and is never written here.
 hermes_mcp_timesheet_sa_json: "{{ lookup('env', 'GOOGLE_SHEETS_SA_JSON') }}"

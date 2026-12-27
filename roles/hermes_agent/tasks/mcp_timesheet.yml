@@ -86,9 +86,8 @@
 # its one new dependency, and it is imported lazily — a venv without it installs, registers and
 # lists its tools, and fails on the first real call.
 #
-# PLACEHOLDER: how aware-reconciler declares it (a plain dependency, or an extra this role must
-# name at install time) had not been given when this was drafted. If it is an extra, the install
-# in `mcp_reconciler.yml` needs to name it; this check is what will say so.
+# It is a plain dependency in aware-reconciler's pyproject, so the reader's install brings it in
+# when the ref moves and nothing here installs it. This check is for the day that stops being true.
 - name: Check the virtualenv can sign a service-account token
   ansible.builtin.command:
     cmd: "{{ hermes_mcp_reconciler_venv }}/bin/python -c 'import google.auth, cryptography'"
@@ -121,7 +120,7 @@
 # The file is SOURCED by a shell and carries a JSON document with a PEM key inside it, which is
 # two layers of quoting that can each be wrong while the template still renders. So read it back
 # the way the launcher will and check the key is still JSON with the fields a service account
-# has. Prints a verdict and never a value.
+# has — accepting base64 of it too, as the tool does. Prints a verdict and never a value.
 - name: Read the key back the way the launcher will
   ansible.builtin.shell:
     cmd: |
@@ -130,11 +129,14 @@
       . {{ hermes_mcp_timesheet_env | quote }}
       set +a
       python3 -c '
-      import json, os
+      import base64, json, os
       try:
-          key = json.loads(os.environ["GOOGLE_SHEETS_SA_JSON"])
+          raw = os.environ["GOOGLE_SHEETS_SA_JSON"].strip()
+          if not raw.startswith("{"):
+              raw = base64.b64decode(raw, validate=True).decode()
+          key = json.loads(raw)
       except Exception as exc:
-          print("NOT JSON: " + type(exc).__name__)
+          print("NOT JSON OR BASE64 OF JSON: " + type(exc).__name__)
       else:
           missing = [f for f in ("client_email", "private_key", "token_uri") if not key.get(f)]
           print("MISSING " + " ".join(missing) if missing else "OK")
@@ -153,7 +155,7 @@
       GOOGLE_SHEETS_SA_JSON read back from {{ hermes_mcp_timesheet_env }} is not a usable
       service-account key: {{ hermes_mcp_timesheet_key_check.stdout | trim | default('no output', true) }}
       {{ (hermes_mcp_timesheet_key_check.stderr | default(''))[-200:] }}
-      Paste the key file's whole contents into the AWX credential, unmodified.
+      Give the key file's whole contents, unmodified, or `base64 -w0` of that file.
     quiet: true
 
 - name: Install the write tool's launcher
