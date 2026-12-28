@@ -92,12 +92,15 @@ def main():
         for f in os.listdir(data):
             os.remove(os.path.join(data, f))
 
-    def run(thread="731", env=None, **extra):
+    def run(thread="731", pay=None, env=None, **extra):
         log = os.path.join(data, "calls.log")
         if os.path.exists(log): os.remove(log)
         ev = {"hermes_home": home, "hermes_cli": stub, "ansible_become": False,
               "hermes_telegram_home_channel": "-1001234567890", "hermes_webhook_port": srv.server_port,
-              "hermes_telegram_cleaning_thread_id": thread, **extra}
+              "hermes_telegram_cleaning_thread_id": thread, "hermes_webhook_static_routes_enabled": thread is not None,
+              "hermes_telegram_cleaning_pay_thread_id": pay or "", "hermes_webhook_pay_routes_enabled": pay is not None,
+              **extra}
+        if thread is None: ev["hermes_telegram_cleaning_thread_id"] = ""
         r = subprocess.run(["ansible-playbook", "-i", "localhost,", play, "-e", json.dumps(ev)],
                            capture_output=True, text=True, env={**os.environ, "HOME": home, **(env or {})})
         calls = [json.loads(l) for l in open(log)] if os.path.exists(log) else []
@@ -116,12 +119,13 @@ def main():
     # 1. a fresh route: closed first, topic before delivery, opened last
     rc, calls, state, out = run()
     want = [("set", "cleaning-hours." + k) for k in ("enabled", "deliver_extra.message_thread_id",
-            "deliver_extra.chat_id", "mirror_to_session", "prompt", "deliver", "enabled")]
+            "deliver_extra.chat_id", "mirror_to_session", "prompt", "deliver", "deliver_only", "enabled")]
     check("fresh route is written in the safe order", rc == 0 and keys(calls) == want, (keys(calls), out))
     check("it is closed first and opened last", calls and calls[0][2] == "false" and calls[-1][2] == "true", calls)
     check("the leaves hold what was asked for", state.get(R + "deliver_extra.message_thread_id") == 731
           and state.get(R + "deliver_extra.chat_id") == -1001234567890 and state.get(R + "mirror_to_session") is True
-          and state.get(R + "deliver") == "telegram" and state.get(R + "enabled") is True, state)
+          and state.get(R + "deliver") == "telegram" and state.get(R + "enabled") is True
+          and state.get(R + "deliver_only") is False, state)
     prompt = state.get(R + "prompt", "")
     check("the prompt arrives whole, on one line, with its fields unrendered",
           "{dates}" in prompt and "{count}" in prompt and "\n" not in prompt and prompt.endswith("ask which."), prompt)
@@ -178,6 +182,53 @@ def main():
     for bad in ("{dates} are missing", "line one\nline two"):
         rc, calls, state, out = run(hermes_webhook_static_routes=[{"name": "x", "thread_id": "731", "prompt": bad}])
         check("prompt %r is refused" % bad[:12], rc != 0 and calls == [], (calls, out))
+
+    # 10. the pay topic: two template-only routes, in their own topic
+    reset()
+    rc, calls, state, out = run(pay="902")
+    P, A = BASE + "cleaning-pay-recap.", BASE + "cleaning-pay-ask."
+    check("hours and pay routes are all built", rc == 0 and all(state.get(x + "enabled") is True for x in (R, P, A)), (state, out))
+    check("pay routes go to the pay topic, hours to its own",
+          state.get(P + "deliver_extra.message_thread_id") == 902 and state.get(A + "deliver_extra.message_thread_id") == 902
+          and state.get(R + "deliver_extra.message_thread_id") == 731, state)
+    check("pay routes are template-only and mirrored; the hours route still runs the agent",
+          state.get(P + "deliver_only") is True and state.get(A + "deliver_only") is True and state.get(R + "deliver_only") is False
+          and state.get(P + "mirror_to_session") is True and state.get(A + "mirror_to_session") is True, state)
+    recap_calls = [k for a, k in keys(calls) if k.startswith("cleaning-pay-recap.")]
+    check("deliver_only is set after deliver, and the route is opened last",
+          recap_calls.index("cleaning-pay-recap.deliver") < recap_calls.index("cleaning-pay-recap.deliver_only")
+          and recap_calls[0].endswith(".enabled") and recap_calls[-1].endswith(".enabled")
+          and recap_calls.index("cleaning-pay-recap.deliver_extra.message_thread_id") < recap_calls.index("cleaning-pay-recap.deliver"),
+          recap_calls)
+    import re
+    fields = lambda t: sorted(set(re.findall(r"\{([a-z_]+)\}", t)))
+    check("the recap template carries exactly the body's fields",
+          fields(state[P + "prompt"]) == ["amount", "hours", "month", "rate", "unanswered", "year_amount", "year_hours"], state[P + "prompt"])
+    check("the pay question carries exactly the body's fields",
+          fields(state[A + "prompt"]) == ["amounts", "months"] and "Did you make the payment" in state[A + "prompt"], state[A + "prompt"])
+    rc, calls, state, out = run(pay="902")
+    check("a second run with both topics writes nothing", rc == 0 and calls == [], (calls, out))
+
+    # 11. the topics arrive separately
+    reset()
+    rc, calls, state, out = run()
+    check("no pay thread id: the hours route is built and no pay route exists",
+          rc == 0 and state.get(R + "enabled") is True and not any("cleaning-pay" in k for k in state), (state, out))
+    reset()
+    rc, calls, state, out = run(thread=None, pay="902")
+    check("pay topic alone: pay routes are built and no hours route exists",
+          rc == 0 and state.get(P + "enabled") is True and not any("cleaning-hours" in k for k in state), (state, out))
+
+    # 12. refusals for the pay topic
+    for bad, why in (("", "empty"), ("1", "General")):
+        reset()
+        rc, calls, state, out = run(pay=bad, hermes_webhook_pay_routes_enabled=True)
+        check("pay thread id %r (%s) is refused and nothing is written" % (bad, why),
+              rc != 0 and calls == [] and state == {} and "would deliver into General" in out, (rc, calls, out))
+    reset()
+    rc, calls, state, out = run(pay="731")
+    check("hours and pay in the same topic is refused and nothing is written",
+          rc != 0 and calls == [] and "need two topics" in out, (calls, out))
 
     shutil.rmtree(work, ignore_errors=True)
     print("\n%d failed" % len(failures) if failures else "\nall passed")

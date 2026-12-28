@@ -273,6 +273,11 @@ hermes_mcp_agent_tools_url: https://agent-tools.prod.rods.me/mcp
 hermes_mcp_agent_tools_expect:
   - get_cleaning_timesheet
   - record_cleaning_hours
+  # The owner's "yes, I paid": stamps today's date in one month's `paid` cell. Takes a month and
+  # nothing else — no amount, no date. Listed here, a run with the tools on FAILS until the
+  # deployed service has it, which is the intent: the pay question must not go live with nothing
+  # able to record its answer.
+  - record_cleaning_payment
 
 # The bearer token, from the AWX credential. The service refuses to start with fewer than 32
 # characters and the role refuses to register with fewer, for the same reason.
@@ -370,6 +375,59 @@ hermes_webhook_static_routes:
       hours, each date is recorded with one call to record_cleaning_hours giving the date and
       the hours as a number, a short note is added only if the owner gave a reason or remark,
       and if the answer does not say which date while more than one is outstanding, ask which.
+
+# --- the PAY topic: two messages that are templates, not agent runs ------------------------
+#
+# The cleaning service is two conversations (owner, 2026-12-28) and they do not share a topic:
+# the daily hours question above, and — in a second topic — one recap when a month is complete
+# and then "Did you make the payment?" once a day until the owner says yes.
+#
+# BOTH ARE `deliver_only`: the rendered template IS the message, and no model runs. That is the
+# point, not an economy. These messages carry money, and **an amount is never composed by the
+# agent** — it goes sheet -> controller -> this template -> Telegram, as the sheet displays it.
+# The wording therefore lives here, in git, and nowhere else.
+#
+# They are mirrored into the Pay topic's session like the hours question, so when the owner
+# answers "yes" there, that session has seen what was asked and calls `record_cleaning_payment`.
+#
+# WHAT A TEMPLATE CANNOT DO is leave a sentence out. `{unanswered}` is empty in most months, and
+# the recap's last sentence is written to read acceptably either way; it is the last one so that
+# an empty value trails off rather than leaving a hole in the middle.
+#
+# The body fields are aware-reconciler's, taken from the plan:
+#   cleaning-pay-recap: month, hours, rate, amount, unanswered, year_hours, year_amount
+#   cleaning-pay-ask:   months, amounts
+# A field the body does not carry is left in the message as its literal `{name}` — visible, and
+# the sign that the two repos disagree.
+#
+# Plain `x`, not a multiplication sign: the prompt travels as a command-line argument and is read
+# back and compared, and a locale that mangles one character would fail every run.
+hermes_webhook_pay_routes_enabled: false
+
+# The Cleaning pay topic's thread id — from AWX, never this repo, like the hours one. A different
+# topic from the hours one; the role refuses the same id for both.
+hermes_telegram_cleaning_pay_thread_id: ""
+
+hermes_webhook_pay_routes:
+  - name: cleaning-pay-recap
+    thread_id: "{{ hermes_telegram_cleaning_pay_thread_id }}"
+    deliver_only: true
+    prompt: >-
+      Cleaning, {month}: {hours} hours x {rate} = {amount} to pay. Year so far: {year_hours}
+      hours, {year_amount}. Days never answered: {unanswered}
+  - name: cleaning-pay-ask
+    thread_id: "{{ hermes_telegram_cleaning_pay_thread_id }}"
+    deliver_only: true
+    prompt: >-
+      Did you make the payment for {months} ({amounts})?
+
+# What the role actually converges: each topic's routes, only when that topic has been switched
+# on. Separate switches because the topics arrive separately — the hours topic exists and the
+# pay topic does not yet, and the absence of one must neither create a route that asks in
+# General nor stop the other from being built.
+hermes_webhook_topic_routes: >-
+  {{ (hermes_webhook_static_routes if (hermes_webhook_static_routes_enabled | bool) else [])
+     + (hermes_webhook_pay_routes if (hermes_webhook_pay_routes_enabled | bool) else []) }}
 
 # Static routes to remove by name — the way out if one misbehaves, and how a renamed route's
 # old name is cleaned up.

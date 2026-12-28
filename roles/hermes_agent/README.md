@@ -310,13 +310,34 @@ route; it falls back to `WEBHOOK_SECRET`.
 **The rule for the next service:** one topic, one entry in `hermes_webhook_static_routes`, its
 thread id from AWX.
 
+### The Pay topic: templates, not agent runs
+
+The cleaning service is two conversations and they do not share a topic (owner, 2026-12-28): the
+daily hours question, and — in a second topic — one recap when a month is complete, then "Did you
+make the payment?" once a day until the owner says yes.
+
+The two pay routes (`cleaning-pay-recap`, `cleaning-pay-ask`, in `hermes_webhook_pay_routes`) are
+**`deliver_only`**: the rendered template is the message and no model runs. They carry money, and
+**an amount is never composed by the agent** — sheet → controller → template → Telegram. The
+wording is in defaults, in git. They are mirrored, so the Pay topic's session has seen the
+question when the owner answers "yes" and calls `record_cleaning_payment`.
+
+- **Its own thread id and its own switch** (`hermes_telegram_cleaning_pay_thread_id`, from AWX).
+  Either topic can exist without the other; the same id for both is refused.
+- **`deliver_only` is set after `deliver`.** Upstream rejects `deliver_only` on a route that
+  delivers to a log, which is what a route without `deliver` does, and a rejected route stops the
+  listener.
+- **A template cannot leave a sentence out.** `{unanswered}` is usually empty, so that sentence is
+  last. A field the body does not carry stays in the message as its literal `{name}`.
+
 ## The agent-tools service: what the agent can change
 
 The read tool below runs on this host. The tools through which the agent *acts* do not: they run
 in Kubernetes, in `aware-reconciler`'s `aware-agent-tools` Deployment, and every later service
-registers its tools there. Today they are `get_cleaning_timesheet` and `record_cleaning_hours` —
-the second writes one number into one **empty** hours cell of an expected work day and refuses
-everything else.
+registers its tools there. Today they are `get_cleaning_timesheet`, `record_cleaning_hours` — which
+writes one number into one **empty** hours cell of an expected work day and refuses everything
+else — and `record_cleaning_payment`, which stamps today's date in one month's empty `paid` cell
+and takes no amount.
 
 What this role leaves on the host is one registration and one bearer token
 (`tasks/mcp_agent_tools.yml`): `hermes mcp add agent-tools --url … --auth header`, with the token

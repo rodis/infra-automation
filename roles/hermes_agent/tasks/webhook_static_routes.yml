@@ -48,21 +48,39 @@
       - "'\n' not in (item.prompt | trim)"
       - (item.prompt | trim)[:1] not in ['{', '[', '-']
       - item.name not in (hermes_webhook_routes | map(attribute='name') | list)
+      - hermes_webhook_topic_routes | selectattr('name', 'equalto', item.name) | list | length == 1
     fail_msg: >-
       Static route "{{ item.name | default('?') }}" is refused. Either its thread id is empty or
       not a topic's number (got "{{ item.thread_id | default('') }}" — it comes from AWX, where
       configure_hermes.yml puts it from the environment; thread 1 is General) and the route would
       deliver into General; or its prompt is empty, spans lines or starts with a character
-      `config set` parses as YAML; or a subscribed route already has the name.
+      `config set` parses as YAML; or another route, subscribed or static, already has the name.
     quiet: true
-  loop: "{{ hermes_webhook_static_routes }}"
+  loop: "{{ hermes_webhook_topic_routes }}"
   loop_control:
     label: "{{ item.name | default('?') }}"
   run_once: true
 
+# Two conversations must not share a topic (owner, 2026-12-28): the hours question and the
+# payment question are answered with a number and with a yes, and a session that holds both
+# cannot tell which one a bare reply belongs to — the same failure General had.
+- name: Refuse hours and pay in the same topic
+  ansible.builtin.assert:
+    that: >-
+      (hermes_telegram_cleaning_thread_id | string | trim)
+      != (hermes_telegram_cleaning_pay_thread_id | string | trim)
+    fail_msg: >-
+      The Cleaning hours topic and the Cleaning pay topic have the same thread id. They are two
+      conversations and need two topics.
+    quiet: true
+  run_once: true
+  when:
+    - hermes_webhook_static_routes_enabled | bool
+    - hermes_webhook_pay_routes_enabled | bool
+
 - name: Converge each topic route
   ansible.builtin.include_tasks: webhook_static_route.yml
-  loop: "{{ hermes_webhook_static_routes }}"
+  loop: "{{ hermes_webhook_topic_routes }}"
   loop_control:
     loop_var: hermes_route
     label: "{{ hermes_route.name }}"
@@ -126,7 +144,7 @@
   become_user: "{{ hermes_user }}"
   environment:
     HERMES_CONFIG: "{{ hermes_data_dir }}/config.yaml"
-    HERMES_WANT: "{{ hermes_webhook_static_routes | length }}"
+    HERMES_WANT: "{{ hermes_webhook_topic_routes | length }}"
   register: hermes_static_mirror_check
   changed_when: false
   failed_when: false
@@ -157,7 +175,9 @@
   ansible.builtin.debug:
     msg: >-
       static routes:
-      {% for r in hermes_webhook_static_routes %}{{ r.name }} -> telegram
-      {{ hermes_telegram_home_channel }} topic {{ r.thread_id }} (mirrored into its session){{ '' if loop.last else '; ' }}{% endfor %}.
+      {% for r in hermes_webhook_topic_routes %}{{ r.name }} -> telegram
+      {{ hermes_telegram_home_channel }} topic {{ r.thread_id }}
+      ({{ 'template sent as written, no model' if r.deliver_only | default(false) | bool else 'agent run' }},
+      mirrored into its session){{ '' if loop.last else '; ' }}{% endfor %}.
       A deleted or renumbered topic falls back to General with only a warning in gateway.log —
       nothing here can detect that.

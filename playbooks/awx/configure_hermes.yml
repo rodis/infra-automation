@@ -144,6 +144,14 @@
     hermes_webhook_static_routes_enabled: >-
       {{ (hermes_telegram_enabled | bool) and (hermes_telegram_cleaning_thread_id | length > 0) }}
 
+    # The Cleaning PAY topic — a second topic, for the monthly recap and "did you pay?". Same
+    # pattern, its own switch: the hours topic exists before this one does, and neither waits
+    # for the other.
+    hermes_telegram_cleaning_pay_thread_id: >-
+      {{ lookup('env', 'HERMES_TELEGRAM_CLEANING_PAY_THREAD_ID') | trim }}
+    hermes_webhook_pay_routes_enabled: >-
+      {{ (hermes_telegram_enabled | bool) and (hermes_telegram_cleaning_pay_thread_id | length > 0) }}
+
     # --- secrets, from the environment (op run / AWX), never from this file ---
     # Staged: register everything the install needs EXCEPT the model credential.
     hermes_staged_install: "{{ (hermes_anthropic_api_key | default('', true)) | length == 0 }}"
@@ -242,10 +250,16 @@
 
     - name: Refuse a topic id that is not a topic's number
       ansible.builtin.assert:
-        that: hermes_telegram_cleaning_thread_id is match('^([0-9]+)?$')
+        that:
+          - hermes_telegram_cleaning_thread_id is match('^([0-9]+)?$')
+          - hermes_telegram_cleaning_pay_thread_id is match('^([0-9]+)?$')
+          - >-
+            hermes_telegram_cleaning_thread_id != hermes_telegram_cleaning_pay_thread_id
+            or hermes_telegram_cleaning_thread_id | length == 0
         fail_msg: >-
-          HERMES_TELEGRAM_CLEANING_THREAD_ID must be digits only: the middle number of a link to
-          any message in the Cleaning topic (https://t.me/c/<group>/<THREAD>/<message>).
+          HERMES_TELEGRAM_CLEANING_THREAD_ID and HERMES_TELEGRAM_CLEANING_PAY_THREAD_ID must each
+          be digits only — the middle number of a link to any message in that topic
+          (https://t.me/c/<group>/<THREAD>/<message>) — and must not be the same topic.
         quiet: true
 
     # --- inventory and host ---------------------------------------------------------------
@@ -507,6 +521,8 @@
           # The routes that ask a question, each into its own topic. On only with a thread id.
           hermes_webhook_static_routes_enabled: "{{ hermes_webhook_static_routes_enabled | bool }}"
           hermes_telegram_cleaning_thread_id: "{{ hermes_telegram_cleaning_thread_id }}"
+          hermes_webhook_pay_routes_enabled: "{{ hermes_webhook_pay_routes_enabled | bool }}"
+          hermes_telegram_cleaning_pay_thread_id: "{{ hermes_telegram_cleaning_pay_thread_id }}"
           hermes_mcp_reconciler_enabled: "{{ hermes_mcp_reconciler_enabled | bool }}"
           hermes_mcp_reconciler_ref: "{{ hermes_mcp_reconciler_ref }}"
           # Explicit, never inferred from the credential — see the vars above.
@@ -537,6 +553,9 @@
           {{ ('Topic routes ON: cleaning-hours asks in topic ' ~ hermes_telegram_cleaning_thread_id ~ '.')
              if (hermes_webhook_static_routes_enabled | bool)
              else 'Topic routes OFF: no HERMES_TELEGRAM_CLEANING_THREAD_ID, so no cleaning-hours route.' }}
+          {{ ('Pay routes ON: recap and pay question go to topic ' ~ hermes_telegram_cleaning_pay_thread_id ~ '.')
+             if (hermes_webhook_pay_routes_enabled | bool)
+             else 'Pay routes OFF: no HERMES_TELEGRAM_CLEANING_PAY_THREAD_ID.' }}
           {{ 'Agent tools ON: the agent can call the tools the service lists.'
              if (hermes_mcp_agent_tools_enabled | bool)
              else ('Agent tools OFF' ~

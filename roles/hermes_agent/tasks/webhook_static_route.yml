@@ -15,6 +15,12 @@
 #      can do is accept a POST and tell nobody — it can never deliver into General, because by
 #      the time it can deliver at all it already knows its topic.
 #
+# A `deliver_only` route (the rendered template IS the message; no model runs) has one more leaf,
+# and it goes AFTER `deliver`. Upstream validates every route when the listener starts and
+# rejects `deliver_only` on a route that delivers to a log — which is what a route with no
+# `deliver` yet does. Set the other way round, the listener would restart onto a route it
+# refuses, and one refused route keeps every route down.
+#
 # Rule 1 was read from upstream `main` and is NOT verified on the installed version. Rule 2 is
 # what holds if it turns out not to be honoured, and its cost would be one accepted-and-unseen
 # ask (the day stays outstanding, so it is asked again the following evening).
@@ -37,6 +43,10 @@
         want: "{{ hermes_route.prompt | trim }}"
       - key: deliver
         want: telegram
+      # Always written, false included, so a route cannot keep a stale `true` from an earlier
+      # shape and silently stop running the agent.
+      - key: deliver_only
+        want: "{{ 'true' if (hermes_route.deliver_only | default(false) | bool) else 'false' }}"
 
 - name: "Read {{ hermes_route.name }} as it is"
   ansible.builtin.command:
