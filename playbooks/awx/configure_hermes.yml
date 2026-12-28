@@ -134,6 +134,16 @@
     hermes_telegram_home_channel_thread_id: "{{ lookup('env', 'HERMES_TELEGRAM_HOME_THREAD_ID') | trim }}"
     hermes_telegram_home_channel_name: "{{ lookup('env', 'HERMES_TELEGRAM_HOME_NAME') | trim }}"
 
+    # The Cleaning topic's thread id — where the `cleaning-hours` route asks its question and
+    # where the owner answers it. From the environment for the reason the chat id is: it
+    # addresses a private conversation and this repository is public. Its presence is what turns
+    # the topic routes on; without it the role creates none, because a route with no topic
+    # delivers into General, which is the failure the topic exists to prevent.
+    hermes_telegram_cleaning_thread_id: >-
+      {{ lookup('env', 'HERMES_TELEGRAM_CLEANING_THREAD_ID') | trim }}
+    hermes_webhook_static_routes_enabled: >-
+      {{ (hermes_telegram_enabled | bool) and (hermes_telegram_cleaning_thread_id | length > 0) }}
+
     # --- secrets, from the environment (op run / AWX), never from this file ---
     # Staged: register everything the install needs EXCEPT the model credential.
     hermes_staged_install: "{{ (hermes_anthropic_api_key | default('', true)) | length == 0 }}"
@@ -229,6 +239,14 @@
           true with no AGENT_TOOLS_TOKEN in the environment.
         quiet: true
       no_log: true
+
+    - name: Refuse a topic id that is not a topic's number
+      ansible.builtin.assert:
+        that: hermes_telegram_cleaning_thread_id is match('^([0-9]+)?$')
+        fail_msg: >-
+          HERMES_TELEGRAM_CLEANING_THREAD_ID must be digits only: the middle number of a link to
+          any message in the Cleaning topic (https://t.me/c/<group>/<THREAD>/<message>).
+        quiet: true
 
     # --- inventory and host ---------------------------------------------------------------
 
@@ -486,6 +504,9 @@
           # The routes the reconciler posts to. Tied to Telegram being on, because a route
           # with no delivery target is a webhook that accepts a fact and tells nobody.
           hermes_webhook_routes_enabled: "{{ hermes_telegram_enabled | bool }}"
+          # The routes that ask a question, each into its own topic. On only with a thread id.
+          hermes_webhook_static_routes_enabled: "{{ hermes_webhook_static_routes_enabled | bool }}"
+          hermes_telegram_cleaning_thread_id: "{{ hermes_telegram_cleaning_thread_id }}"
           hermes_mcp_reconciler_enabled: "{{ hermes_mcp_reconciler_enabled | bool }}"
           hermes_mcp_reconciler_ref: "{{ hermes_mcp_reconciler_ref }}"
           # Explicit, never inferred from the credential — see the vars above.
@@ -513,6 +534,9 @@
              if (hermes_mcp_reconciler_enabled | bool)
              else 'Reconciler reader OFF: no RECONCILER_MYSQL_DSN, so the agent can talk but cannot
                    answer anything about a process.' }}
+          {{ ('Topic routes ON: cleaning-hours asks in topic ' ~ hermes_telegram_cleaning_thread_id ~ '.')
+             if (hermes_webhook_static_routes_enabled | bool)
+             else 'Topic routes OFF: no HERMES_TELEGRAM_CLEANING_THREAD_ID, so no cleaning-hours route.' }}
           {{ 'Agent tools ON: the agent can call the tools the service lists.'
              if (hermes_mcp_agent_tools_enabled | bool)
              else ('Agent tools OFF' ~

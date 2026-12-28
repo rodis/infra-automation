@@ -132,6 +132,7 @@ Spacelift context variables:
 | `HERMES_ANTHROPIC_API_KEY` | model credential; asserted non-empty |
 | `HERMES_WEBHOOK_SECRET` | the secret every webhook route is pinned to, and the gateway's fallback; asserted ≥32 chars. Not just a fallback: `subscribe` generates a per-route secret when `--secret` is omitted, and the verifier prefers it |
 | `HERMES_TELEGRAM_BOT_TOKEN` | Telegram bot token; asserted non-empty when Telegram is on |
+| `AGENT_TOOLS_TOKEN` | bearer token for the agent-tools service; asserted ≥32 chars when `hermes_mcp_agent_tools_enabled` |
 
 Nothing secret is in this repo. `.env` is written `0600` under `no_log`.
 
@@ -250,6 +251,85 @@ reconciler's `invoice-closed` announcement lands in the group's **General** topi
 process it is about. Accepted by the owner (2026-12-10) over hand-editing
 `~/.hermes/webhook_subscriptions.json`, which upstream owns and which also holds the route's HMAC
 secret. Task vault: `hermes-webhook-topic-delivery`.
+
+**That paragraph is true of `webhook subscribe` and of `invoice-closed`, and no longer the whole
+story** — see the next section.
+
+### Routes that ask a question go into their own topic
+
+A notification can land in General. A question cannot, and the owner found out why on 2026-12-28:
+the cleaning question arrived in General, the answer was typed there, and the agent took it for an
+answer about the invoice. General is one shared session; with more than one service it cannot tell
+whose answer it is holding. So a route that asks is delivered into its service's topic, **and if it
+cannot be, it is not created** — General is not a fallback.
+
+The way in is the one the 2026-12-10 investigation did not look at. Hermes reads routes from two
+places: the subscriptions file `webhook subscribe` writes, and **`platforms.webhook.extra.routes`
+in its config** ("static" routes, which win). A static route can carry
+`deliver_extra.message_thread_id`, which the runtime does pass to the Telegram send, and
+`mirror_to_session: true`, which copies the delivered message into the topic's own session, so the
+session that receives the answer has seen the question. Proven on this host with a throwaway route
+on 2026-12-28 (Hermes v1.0.0, `2e0157dd93`): keys accepted, message in the topic and not in
+General, `{dates}` rendered, the owner's plain reply understood.
+
+This is not the hand edit of `webhook_subscriptions.json` the owner declined, and it is not
+hand-writing `config.yaml` either: each leaf is one scalar set with `hermes config set`
+(`tasks/webhook_static_routes.yml`, `hermes_webhook_static_routes`). No secret is set on the
+route; it falls back to `WEBHOOK_SECRET`.
+
+| what | where it comes from |
+| :-- | :-- |
+| the route, its prompt | `hermes_webhook_static_routes` in defaults — edited in git |
+| the chat | `hermes_telegram_home_channel` |
+| the topic | `hermes_telegram_cleaning_thread_id`, from AWX — **never this repo** |
+
+**Things that are true of it and easy to trip on:**
+
+- **`config set` is live.** Each call is applied to the running gateway at once and restarts the
+  webhook listener, so a route exists half-built. The role closes it first (`enabled: false`, which
+  upstream answers with 403), sets the thread id before `deliver`, reads every leaf back, and opens
+  it last. While it is closed, or during a listener restart, the reconciler is *refused* — its pass
+  ends `Failed`, nothing is recorded as asked, and the next pass retries. A run in which nothing
+  differs writes nothing. That `enabled: false` is honoured was read from upstream, not seen here;
+  the thread-id-before-`deliver` order is what holds if it is not.
+- **A route with no thread id is refused by an assert**, digits only and not `1`. It would not be a
+  broken route. It would be a working one that asks in General.
+- **A deleted or renumbered topic falls back to General** with only a warning in `gateway.log`.
+  Nothing in the role can see that.
+- **The mirror needs a session to write into.** The owner creates the topic by hand (Hermes only
+  creates topics in private chats) and must have written in it once.
+- **`mirror_to_session` must be a boolean.** Upstream tests `is True`; the text `true` reads back
+  the same and means no mirror. The role looks at how it was stored.
+- **One bad route stops the whole listener.** Routes are validated when it starts. The way out is
+  `hermes_webhook_static_routes_absent`.
+- **The agent will reach for the invoice tools unless told not to.** In the proof it called
+  `list_cycles` and offered an invoice. The cleaning prompt names those tools as off limits.
+- **Hermes's event type is not the body's `event`.** It reads `event_type` or `type`, and logs
+  `event=unknown` otherwise. Prompts here use `{dates}` and `{count}`.
+
+**The rule for the next service:** one topic, one entry in `hermes_webhook_static_routes`, its
+thread id from AWX.
+
+## The agent-tools service: what the agent can change
+
+The read tool below runs on this host. The tools through which the agent *acts* do not: they run
+in Kubernetes, in `aware-reconciler`'s `aware-agent-tools` Deployment, and every later service
+registers its tools there. Today they are `get_cleaning_timesheet` and `record_cleaning_hours` —
+the second writes one number into one **empty** hours cell of an expected work day and refuses
+everything else.
+
+What this role leaves on the host is one registration and one bearer token
+(`tasks/mcp_agent_tools.yml`): `hermes mcp add agent-tools --url … --auth header`, with the token
+in `.env` under the name Hermes derives from the server name (`MCP_AGENT_TOOLS_API_KEY`) and only a
+`${…}` reference in `config.yaml`. The role checks both, and that the tools in
+`hermes_mcp_agent_tools_expect` are listed.
+
+- **Off by default, and not inferred from the token** (`hermes_mcp_agent_tools_enabled`). The
+  plan keeps the token in place with the tools unregistered; turning them on is an explicit re-run
+  of `configure_hermes.yml` with `-e hermes_mcp_agent_tools_enabled=true`.
+- **A green run proves the service and the token, not the spreadsheet.** Tools list even when
+  their own secrets are missing.
+- **The service must be deployed first**: `mcp add` connects before it saves anything.
 
 ## The reconciler's read tool
 

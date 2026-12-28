@@ -426,6 +426,14 @@
       - hermes_webhook_routes_enabled | bool
       - hermes_telegram_enabled | bool
 
+  # After the subscribed routes, and separate from them: these are written into the config, can
+  # name a topic, and are refused outright when they could not.
+  - name: Converge the routes that deliver into a topic
+    ansible.builtin.include_tasks: webhook_static_routes.yml
+    when:
+      - hermes_webhook_static_routes_enabled | bool
+      - hermes_telegram_enabled | bool
+
   # --- record what actually landed ---------------------------------------------------------
 
   # Upstream publishes no version pin, so the deployed version cannot be an INPUT. It can still

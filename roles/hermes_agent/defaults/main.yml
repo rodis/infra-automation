@@ -310,3 +310,67 @@ hermes_webhook_routes:
       owner plainly that the invoice is finished: the period it covered, the total, and when the
       payment completed. Use only figures from the tool. Do not invent anything, and do not ask
       the owner to confirm anything — this is a notification, not a question.
+
+# --- routes that ASK something, delivered into their own Telegram topic --------------------
+#
+# `invoice-closed` above is a notification: it lands in General and nobody answers it. A route
+# that asks a question is different, and the owner found out how on 2026-12-28 — the question
+# arrived in General, the answer was typed there, and the agent took it for an answer about the
+# invoice. General is one shared session. So a question goes into its service's OWN topic, and if
+# it cannot, the route is not created at all.
+#
+# These are "static" routes: written into Hermes's config leaf by leaf with `hermes config set`
+# (see tasks/webhook_static_routes.yml for why that is possible when `webhook subscribe` cannot
+# name a topic, and for the proof on this host). Each one is delivered into `thread_id` of the
+# home channel's chat and mirrored into that topic's session, so the session that receives the
+# answer has seen the question.
+#
+# Off unless a thread id has been supplied — the AWX playbook turns it on when it has one.
+hermes_webhook_static_routes_enabled: false
+
+# The Cleaning topic's thread id. NOT IN THIS REPO, for the reason the chat id is not: it
+# addresses a private conversation and this repository is public. It arrives through AWX. The
+# owner creates the topic by hand — Hermes only creates topics in private chats — and must have
+# written in it at least once, because the mirror needs an existing session to write into.
+hermes_telegram_cleaning_thread_id: ""
+
+# THE PROMPT IS ONE LINE and must not begin with `{`, `[` or `-`: `config set` parses a value
+# shaped like a YAML list or mapping. The role refuses one that does.
+#
+# What the cleaning prompt is careful about, and why each is there:
+#
+#   * IT NAMES THE INVOICE TOOLS AS OFF LIMITS. In the proof on this host the agent, handed a
+#     cleaning question, called `list_cycles` and offered the owner an invoice. The reader is
+#     registered for every session, so the prompt has to say this is not that.
+#   * IT READS BEFORE IT ASKS. The body is a fact from the reconciler's last pass; the sheet may
+#     have been filled in by hand since. `get_cleaning_timesheet` is the current truth, and the
+#     prompt falls back to the body's dates only when the tool is not there.
+#   * IT USES `{dates}` AND `{count}` ONLY. Both rendered in the proof. `{event}` is avoided:
+#     Hermes takes its event type from a body field called `event_type` or `type`, and logged
+#     `event=unknown` for a body that carried `event`.
+#   * IT ASKS AND STOPS. The run that asks is not the session that hears the answer — that one
+#     is the topic's, which sees only the delivered message (mirrored) and the tools' own
+#     descriptions. So the delivered message must stand on its own, and what to do with the
+#     answer is the tool descriptions' job in aware-reconciler, not this prompt's. The last
+#     sentence repeats the rules anyway, for a version in which the same session carries on.
+hermes_webhook_static_routes:
+  - name: cleaning-hours
+    thread_id: "{{ hermes_telegram_cleaning_thread_id }}"
+    prompt: >-
+      The reconciler reports that the house cleaner's hours are missing from the cleaning
+      timesheet for {count} day(s), namely {dates}. This is only about the cleaner's hours. It
+      has nothing to do with invoices, so do not call list_cycles or get_cycle_state and do not
+      mention or offer anything about an invoice. First call get_cleaning_timesheet and go by
+      what it reports as outstanding now rather than by the dates above; if that tool is not
+      available, go by the dates above. If nothing is outstanding any more, say so in one short
+      line and stop. Otherwise send the owner one short message that says it is about the
+      cleaner's hours, lists every outstanding date in full, asks how many hours she worked on
+      each, and says that "she did not come" is a fine answer. Do not record anything in this
+      turn and never guess or invent a number. When the owner answers, "did not come" means 0
+      hours, each date is recorded with one call to record_cleaning_hours giving the date and
+      the hours as a number, a short note is added only if the owner gave a reason or remark,
+      and if the answer does not say which date while more than one is outstanding, ask which.
+
+# Static routes to remove by name — the way out if one misbehaves, and how a renamed route's
+# old name is cleaned up.
+hermes_webhook_static_routes_absent: []

@@ -1,0 +1,162 @@
+---
+# ONE topic route, converged leaf by leaf. Included once per entry of
+# `hermes_webhook_static_routes`, as `hermes_route`.
+#
+# THE ORDER IS THE POINT. Every `config set` takes effect on the running gateway immediately, so
+# between the first leaf and the last the route exists and is incomplete. Two rules keep an
+# incomplete route from doing harm:
+#
+#   1. `enabled: false` FIRST, `enabled: true` LAST. Upstream answers a POST to a disabled route
+#      with 403 and runs nothing. So while the route is being built or changed the reconciler is
+#      REFUSED, which is the outcome it handles: its adapter raises, the pass ends Failed, no
+#      `asked_at` is written, and the next pass asks again.
+#   2. In case a version ignores `enabled`: the thread id is set BEFORE `deliver`. A route with
+#      no `deliver` answers into a log file, not into Telegram. So the worst an incomplete route
+#      can do is accept a POST and tell nobody — it can never deliver into General, because by
+#      the time it can deliver at all it already knows its topic.
+#
+# Rule 1 was read from upstream `main` and is NOT verified on the installed version. Rule 2 is
+# what holds if it turns out not to be honoured, and its cost would be one accepted-and-unseen
+# ask (the day stays outstanding, so it is asked again the following evening).
+#
+# NOTHING IS WRITTEN WHEN NOTHING DIFFERS. Each `config set` restarts the webhook listener, and
+# for those seconds every route — the invoice's included — refuses connections. An ordinary run
+# of the role therefore costs this route no restart at all.
+
+- name: "Name the leaves of {{ hermes_route.name }}"
+  ansible.builtin.set_fact:
+    hermes_route_base: "platforms.webhook.extra.routes.{{ hermes_route.name }}"
+    hermes_route_leaves:
+      - key: deliver_extra.message_thread_id
+        want: "{{ hermes_route.thread_id | string | trim }}"
+      - key: deliver_extra.chat_id
+        want: "{{ hermes_telegram_home_channel | string | trim }}"
+      - key: mirror_to_session
+        want: "true"
+      - key: prompt
+        want: "{{ hermes_route.prompt | trim }}"
+      - key: deliver
+        want: telegram
+
+- name: "Read {{ hermes_route.name }} as it is"
+  ansible.builtin.command:
+    argv:
+      - "{{ hermes_cli }}"
+      - config
+      - get
+      - "{{ hermes_route_base }}.{{ item.key }}"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  loop: "{{ hermes_route_leaves + [{'key': 'enabled', 'want': 'true'}] }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: hermes_route_now
+  changed_when: false
+  failed_when: false
+
+# Booleans are compared without regard to case: `config get` prints a stored boolean as Python
+# or as YAML depending on the version, and either is the same setting.
+- name: "Work out what differs in {{ hermes_route.name }}"
+  ansible.builtin.set_fact:
+    hermes_route_differs: >-
+      {%- set out = [] -%}
+      {%- for r in hermes_route_now.results if r.item.key != 'enabled' -%}
+      {%- set have = r.stdout | default('') | trim -%}
+      {%- if (have | lower if r.item.want in ['true', 'false'] else have) != r.item.want -%}
+      {%- set _ = out.append(r.item.key) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ out | join(',') }}
+    hermes_route_enabled_now: >-
+      {{ (hermes_route_now.results | selectattr('item.key', 'equalto', 'enabled') | first).stdout
+         | default('') | trim | lower == 'true' }}
+
+- name: "Close {{ hermes_route.name }} before changing it"
+  ansible.builtin.command:
+    argv:
+      - "{{ hermes_cli }}"
+      - config
+      - set
+      - "{{ hermes_route_base }}.enabled"
+      - "false"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  when: hermes_route_differs | length > 0
+
+- name: "Set the leaves of {{ hermes_route.name }} that differ, thread id before delivery"
+  ansible.builtin.command:
+    argv:
+      - "{{ hermes_cli }}"
+      - config
+      - set
+      - "{{ hermes_route_base }}.{{ item.key }}"
+      - "{{ item.want }}"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  loop: "{{ hermes_route_leaves }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when: item.key in hermes_route_differs.split(',')
+
+- name: "Read {{ hermes_route.name }} back"
+  ansible.builtin.command:
+    argv:
+      - "{{ hermes_cli }}"
+      - config
+      - get
+      - "{{ hermes_route_base }}.{{ item.key }}"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  loop: "{{ hermes_route_leaves }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: hermes_route_after
+  changed_when: false
+  failed_when: false
+
+# Failing HERE leaves the route closed, on purpose: a route whose leaves are not what was asked
+# for is not opened. The reconciler is refused until a later run gets it right.
+- name: "Refuse to open {{ hermes_route.name }} unless every leaf reads back"
+  ansible.builtin.assert:
+    that: >-
+      ((item.stdout | default('') | trim | lower)
+       if item.item.want in ['true', 'false']
+       else (item.stdout | default('') | trim)) == item.item.want
+    fail_msg: >-
+      {{ hermes_route_base }}.{{ item.item.key }} did not read back as it was set
+      {{ '' if item.item.key == 'deliver_extra.chat_id' else
+         '(got "' ~ (item.stdout | default('') | trim)[:120] ~ '")' }}.
+      The route is left closed (enabled: false), so the reconciler is refused instead of being
+      answered by a route that is not what this role describes.
+      {{ (item.stderr | default(''))[-200:] }}
+    quiet: true
+  loop: "{{ hermes_route_after.results }}"
+  loop_control:
+    label: "{{ item.item.key }}"
+
+- name: "Open {{ hermes_route.name }}"
+  ansible.builtin.command:
+    argv:
+      - "{{ hermes_cli }}"
+      - config
+      - set
+      - "{{ hermes_route_base }}.enabled"
+      - "true"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  when: hermes_route_differs | length > 0 or not (hermes_route_enabled_now | bool)
