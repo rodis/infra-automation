@@ -1,0 +1,183 @@
+---
+# Routes that deliver into a Telegram TOPIC — defined in Hermes's config, not with
+# `webhook subscribe`.
+#
+# `webhook_routes.yml` records at length that a subscribed route cannot name a topic, and that is
+# still true of `subscribe`. It never looked at the other place routes come from:
+# `platforms.webhook.extra.routes` in the config ("static" routes, which win over subscribed ones
+# of the same name). A static route can carry `deliver_extra.message_thread_id`, which the runtime
+# passes to the Telegram send, and `mirror_to_session`, which copies the delivered message into
+# the topic's own session — so the session that receives the owner's answer has seen the question.
+#
+# PROVEN ON THIS HOST, 2026-12-28, Hermes v1.0.0 (2e0157dd93), with a throwaway route: the keys
+# were accepted, the message arrived in the topic and not in General, a `{dates}` string rendered,
+# and the owner's plain reply in the topic was understood.
+#
+# WHY IT MATTERS (owner, 2026-12-28): General is one shared session. A question delivered there
+# was answered there, and the agent took the answer for one about the invoice. So for a route
+# that ASKS something, the topic is a condition, not tidiness — and General is not a fallback.
+#
+# THIS IS NOT HAND-WRITING config.yaml, which the role still never does: each leaf is one scalar
+# written with `hermes config set`, the same verb `hermes_config` uses. No secret is set on the
+# route; it falls back to WEBHOOK_SECRET in `.env`, the one the reconciler signs with.
+#
+# A ROUTE IS LIVE WHILE IT IS BEING BUILT, and the order in `webhook_static_route.yml` exists
+# because of it. Observed on this host: every `config set` is applied to the running gateway at
+# once and restarts the webhook listener. See that file for what is set when, and why.
+
+- name: Refuse a topic route with nowhere to deliver
+  ansible.builtin.assert:
+    that: hermes_telegram_home_channel | string | length > 0
+    fail_msg: >-
+      A static route delivers into a topic of the home channel's chat, and
+      hermes_telegram_home_channel is empty.
+    quiet: true
+  run_once: true
+
+# THE ASSERT THE WHOLE FILE EXISTS FOR. A route with no thread id is not a broken route: it is a
+# working one that delivers into General, which is exactly what failed. Digits only, because a
+# value that is not a number would be stored as text and sent to Telegram as a thread that does
+# not exist — and upstream then falls back to General with a warning.
+- name: Refuse a topic route that would deliver into General
+  ansible.builtin.assert:
+    that:
+      - item.name is match('^[a-z0-9][a-z0-9-]*$')
+      - (item.thread_id | default('') | string | trim) is match('^[0-9]+$')
+      - (item.thread_id | string | trim | int) > 1
+      - item.prompt | default('') | trim | length > 0
+      - "'\n' not in (item.prompt | trim)"
+      - (item.prompt | trim)[:1] not in ['{', '[', '-']
+      - item.name not in (hermes_webhook_routes | map(attribute='name') | list)
+      - hermes_webhook_topic_routes | selectattr('name', 'equalto', item.name) | list | length == 1
+    fail_msg: >-
+      Static route "{{ item.name | default('?') }}" is refused. Either its thread id is empty or
+      not a topic's number (got "{{ item.thread_id | default('') }}" — it comes from AWX, where
+      configure_hermes.yml puts it from the environment; thread 1 is General) and the route would
+      deliver into General; or its prompt is empty, spans lines or starts with a character
+      `config set` parses as YAML; or another route, subscribed or static, already has the name.
+    quiet: true
+  loop: "{{ hermes_webhook_topic_routes }}"
+  loop_control:
+    label: "{{ item.name | default('?') }}"
+  run_once: true
+
+# Two conversations must not share a topic (owner, 2026-12-28): the hours question and the
+# payment question are answered with a number and with a yes, and a session that holds both
+# cannot tell which one a bare reply belongs to — the same failure General had.
+- name: Refuse hours and pay in the same topic
+  ansible.builtin.assert:
+    that: >-
+      (hermes_telegram_cleaning_thread_id | string | trim)
+      != (hermes_telegram_cleaning_pay_thread_id | string | trim)
+    fail_msg: >-
+      The Cleaning hours topic and the Cleaning pay topic have the same thread id. They are two
+      conversations and need two topics.
+    quiet: true
+  run_once: true
+  when:
+    - hermes_webhook_static_routes_enabled | bool
+    - hermes_webhook_pay_routes_enabled | bool
+
+- name: Converge each topic route
+  ansible.builtin.include_tasks: webhook_static_route.yml
+  loop: "{{ hermes_webhook_topic_routes }}"
+  loop_control:
+    loop_var: hermes_route
+    label: "{{ hermes_route.name }}"
+
+# `config unset` is NOT applied to the running gateway the way `config set` is (upstream routes
+# only `set` through its live path), hence the restart. Removing a route is also the way out if
+# one ever misbehaves: every route is validated when the listener starts, and one bad route keeps
+# the whole listener down, the invoice's notification with it.
+- name: Read the routes declared absent
+  ansible.builtin.command:
+    argv:
+      - "{{ hermes_cli }}"
+      - config
+      - get
+      - "platforms.webhook.extra.routes.{{ item }}"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  loop: "{{ hermes_webhook_static_routes_absent }}"
+  register: hermes_static_absent_now
+  changed_when: false
+  failed_when: false
+
+- name: Remove the routes declared absent
+  ansible.builtin.command:
+    argv:
+      - "{{ hermes_cli }}"
+      - config
+      - unset
+      - "platforms.webhook.extra.routes.{{ item.item }}"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  loop: "{{ hermes_static_absent_now.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when:
+    - item.rc == 0
+    - item.stdout | default('') | trim | length > 0
+  notify: Restart hermes gateway
+
+# `mirror_to_session` must be the BOOLEAN true. Upstream tests `is True`, so the text "true"
+# reads back identically through `config get` and silently means "no mirror" — the answering
+# session then never sees the question, which is half of what the topic is for. So look at how
+# it was actually stored. A verdict is printed, never the file.
+- name: Check the mirror flag was stored as a boolean
+  ansible.builtin.shell:
+    cmd: |
+      python3 -c '
+      import os, re
+      text = open(os.environ["HERMES_CONFIG"]).read()
+      have = len(re.findall(r"^\s+mirror_to_session:\s+true\s*$", text, re.M))
+      want = int(os.environ["HERMES_WANT"])
+      print("OK" if have >= want else "ONLY %d OF %d" % (have, want))
+      '
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HERMES_CONFIG: "{{ hermes_data_dir }}/config.yaml"
+    HERMES_WANT: "{{ hermes_webhook_topic_routes | length }}"
+  register: hermes_static_mirror_check
+  changed_when: false
+  failed_when: false
+
+- name: Refuse a mirror flag stored as text
+  ansible.builtin.assert:
+    that: hermes_static_mirror_check.stdout | trim == "OK"
+    fail_msg: >-
+      {{ hermes_static_mirror_check.stdout | trim | default('no verdict', true) }} static routes
+      have `mirror_to_session: true` as an unquoted boolean in config.yaml. A quoted or missing
+      one means the question is delivered and the topic's session never learns it was asked.
+      {{ (hermes_static_mirror_check.stderr | default(''))[-200:] }}
+    quiet: true
+
+# Every `config set` above restarted the listener. Do not finish the run on the assumption that
+# it came back: a route the gateway rejects keeps it down, and that silences every route.
+- name: Wait for the webhook listener after the route changes
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ hermes_webhook_port }}/health"
+    return_content: true
+  register: hermes_static_health
+  until: hermes_static_health.status == 200
+  retries: 12
+  delay: 5
+  changed_when: false
+
+- name: Report the topic routes
+  ansible.builtin.debug:
+    msg: >-
+      static routes:
+      {% for r in hermes_webhook_topic_routes %}{{ r.name }} -> telegram
+      {{ hermes_telegram_home_channel }} topic {{ r.thread_id }}
+      ({{ 'template sent as written, no model' if r.deliver_only | default(false) | bool else 'agent run' }},
+      mirrored into its session){{ '' if loop.last else '; ' }}{% endfor %}.
+      A deleted or renumbered topic falls back to General with only a warning in gateway.log —
+      nothing here can detect that.
