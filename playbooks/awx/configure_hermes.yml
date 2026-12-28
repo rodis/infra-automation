@@ -57,6 +57,8 @@
     hermes_telegram_credential_name: "Hermes Agent Telegram bot"
     hermes_db_credential_type_name: "Reconciler Database"
     hermes_db_credential_name: "Reconciler read-only DSN"
+    hermes_agent_tools_credential_type_name: "Agent Tools"
+    hermes_agent_tools_credential_name: "Agent tools bearer token"
     hermes_template_name: "General: Hermes: Install"
     hermes_organization: Default
 
@@ -142,6 +144,24 @@
     hermes_telegram_bot_token: "{{ lookup('env', 'HERMES_TELEGRAM_BOT_TOKEN') }}"
     hermes_mcp_reconciler_dsn: "{{ lookup('env', 'RECONCILER_MYSQL_DSN') }}"
 
+    # --- the agent-tools service: how the agent ACTS for a service ---------------------------
+    #
+    # The tools run in Kubernetes; the host holds a URL and this one bearer token. Nothing Google
+    # comes through AWX.
+    #
+    # TWO switches, and they are separate on purpose. The CREDENTIAL is registered when the token
+    # is present, like every other one here. The REGISTRATION is not: the plan runs the
+    # controller in dry run for a week with the token in place and the tools unregistered, so
+    # "the token exists" must not mean "the agent may act". Turning it on is a deliberate re-run:
+    #
+    #   ... configure_hermes.yml -e hermes_mcp_agent_tools_enabled=true
+    #
+    # and it shows up in the template's extra_vars and in this play's last line, not in an
+    # inference somebody has to reconstruct.
+    hermes_mcp_agent_tools_enabled: false
+    hermes_agent_tools_token: "{{ lookup('env', 'AGENT_TOOLS_TOKEN') | trim }}"
+    hermes_agent_tools_credential_present: "{{ hermes_agent_tools_token | length > 0 }}"
+
   tasks:
     # Fail before creating half the objects. A partial run leaves AWX holding an inventory and a
     # host with no credential, which looks configured and cannot launch.
@@ -194,6 +214,21 @@
           Pass -e 'hermes_telegram_allowed_users=[<numeric id>]'.
         quiet: true
       when: hermes_telegram_enabled | bool
+
+    # The role asserts this on the host too. Here as well, for the same reason as the Telegram
+    # allow-list above: this play writes the flag into the template, and a template that says
+    # "agent tools on" with no token attached fails only when somebody launches it. A short
+    # token is refused whether or not the flag is on — the service would not start with it.
+    - name: Refuse an agent-tools token the service would refuse
+      ansible.builtin.assert:
+        that:
+          - hermes_agent_tools_token | length >= 32 or not (hermes_agent_tools_credential_present | bool)
+          - hermes_agent_tools_credential_present | bool or not (hermes_mcp_agent_tools_enabled | bool)
+        fail_msg: >-
+          AGENT_TOOLS_TOKEN is shorter than 32 characters, or hermes_mcp_agent_tools_enabled is
+          true with no AGENT_TOOLS_TOKEN in the environment.
+        quiet: true
+      no_log: true
 
     # --- inventory and host ---------------------------------------------------------------
 
@@ -384,6 +419,41 @@
       no_log: true
       when: hermes_mcp_reconciler_enabled | bool
 
+    # A FIFTH type, and the first behind which the agent can WRITE something. One field: the
+    # bearer token for the agent-tools service. It is one token for every tool registered there
+    # (owner, 2026-12-28), so this credential does not grow as services are added.
+    - name: Credential type for the agent-tools service
+      awx.awx.credential_type:
+        name: "{{ hermes_agent_tools_credential_type_name }}"
+        kind: cloud
+        description: >-
+          Bearer token for the agent-tools service in Kubernetes, injected as an env var. The
+          role writes it to the agent's .env under the name Hermes derives for the MCP server.
+        inputs:
+          fields:
+            - id: agent_tools_token
+              type: string
+              label: Agent-tools bearer token
+              secret: true
+          required:
+            - agent_tools_token
+        injectors:
+          env:
+            AGENT_TOOLS_TOKEN: "{{ '{{ agent_tools_token }}' }}"
+        state: present
+      when: hermes_agent_tools_credential_present | bool
+
+    - name: Credential holding the agent-tools token
+      awx.awx.credential:
+        name: "{{ hermes_agent_tools_credential_name }}"
+        organization: "{{ hermes_organization }}"
+        credential_type: "{{ hermes_agent_tools_credential_type_name }}"
+        inputs:
+          agent_tools_token: "{{ hermes_agent_tools_token }}"
+        state: present
+      no_log: true
+      when: hermes_agent_tools_credential_present | bool
+
     # --- the template -------------------------------------------------------------------------
 
     # Inventory is BOUND here rather than prompted. Almost every template in this AWX has
@@ -401,7 +471,8 @@
         credentials: "{{ [hermes_machine_credential_name, hermes_webhook_credential_name]
                           + ([] if (hermes_staged_install | bool) else [hermes_model_credential_name])
                           + ([hermes_telegram_credential_name] if (hermes_telegram_enabled | bool) else [])
-                          + ([hermes_db_credential_name] if (hermes_mcp_reconciler_enabled | bool) else []) }}"
+                          + ([hermes_db_credential_name] if (hermes_mcp_reconciler_enabled | bool) else [])
+                          + ([hermes_agent_tools_credential_name] if (hermes_agent_tools_credential_present | bool) else []) }}"
         extra_vars:
           hermes_hosts: "{{ hermes_host_group }}"
           hermes_webhook_allow_from: "{{ hermes_webhook_allow_from }}"
@@ -417,6 +488,8 @@
           hermes_webhook_routes_enabled: "{{ hermes_telegram_enabled | bool }}"
           hermes_mcp_reconciler_enabled: "{{ hermes_mcp_reconciler_enabled | bool }}"
           hermes_mcp_reconciler_ref: "{{ hermes_mcp_reconciler_ref }}"
+          # Explicit, never inferred from the credential — see the vars above.
+          hermes_mcp_agent_tools_enabled: "{{ hermes_mcp_agent_tools_enabled | bool }}"
         become_enabled: true
         ask_variables_on_launch: true    # so an upgrade run can pass -e hermes_update=true
         state: present
@@ -440,3 +513,9 @@
              if (hermes_mcp_reconciler_enabled | bool)
              else 'Reconciler reader OFF: no RECONCILER_MYSQL_DSN, so the agent can talk but cannot
                    answer anything about a process.' }}
+          {{ 'Agent tools ON: the agent can call the tools the service lists.'
+             if (hermes_mcp_agent_tools_enabled | bool)
+             else ('Agent tools OFF' ~
+                   (' (token registered; turn on with -e hermes_mcp_agent_tools_enabled=true).'
+                    if (hermes_agent_tools_credential_present | bool)
+                    else ': no AGENT_TOOLS_TOKEN, so no credential either.')) }}

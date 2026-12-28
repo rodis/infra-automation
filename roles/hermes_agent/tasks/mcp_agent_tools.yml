@@ -1,0 +1,210 @@
+---
+# The agent-tools service — how the agent ACTS for a service.
+#
+# `mcp_reconciler.yml` gives the agent eyes on a process, from a server that runs on this host.
+# This is the other half and it runs nothing here: the tools live in Kubernetes
+# (aware-reconciler's `aware-agent-tools` Deployment), and what this file leaves on the host is
+# one registration in config.yaml and one token in `.env`. Written once, for every service that
+# will ever register a tool there — which is why it is named for the service and not for the
+# cleaning timesheet, its first tenant.
+#
+# THE TOKEN IS ALREADY IN `.env` WHEN THIS RUNS, and that ordering is the whole trick.
+# `hermes mcp add --auth header` has no flag that takes a token. Read from upstream `main`
+# (`hermes_cli/mcp_config.py`, 2026-12-28):
+#
+#   * it derives a variable name from the server name (`_env_key_for_server`);
+#   * if that variable is ALREADY SET — in the environment or in `.env` — it prints
+#     "already configured", writes only `Authorization: Bearer ${MCP_..._API_KEY}` into
+#     config.yaml, and asks for nothing;
+#   * otherwise it prompts for the token on the terminal.
+#
+# So `main.yml` writes the token into `.env` under that derived name (see `env.j2`), and the add
+# below never sees it. Nothing here passes the token on a command line or on stdin.
+#
+# THAT IS UPSTREAM `main`, NOT NECESSARILY THE VERSION ON THIS HOST. The host's own
+# `mcp add --help` (owner, 2026-12-28) shows the same flags, and no more than that was checked
+# there. So nothing below trusts the behaviour: after the add, the registration is read back, the
+# token is searched for in config.yaml, and the tools are listed through the real client. A
+# version that prompts instead gets an empty answer, saves no header, is refused by the service
+# with 401 and fails here — loudly, with the tools unregistered, which is the safe way round.
+
+# --- registration, converged rather than assumed ------------------------------------------
+#
+# `mcp get`, not `mcp list`: `list` cuts the target to 25 characters, which is too short to tell
+# this URL from another on the same host. Every hermes CLI call is fed stdin and bounded by
+# `timeout`, for the reasons recorded at length in `mcp_reconciler.yml`.
+- name: Read the agent-tools registration
+  ansible.builtin.command:
+    cmd: "timeout 60 {{ hermes_cli }} mcp get {{ hermes_mcp_agent_tools_name | quote }}"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  register: hermes_mcp_agent_tools_registered
+  changed_when: false
+  failed_when: false
+
+- name: Drop an agent-tools registration that points somewhere else
+  ansible.builtin.command:
+    cmd: "timeout 60 {{ hermes_cli }} mcp remove {{ hermes_mcp_agent_tools_name | quote }}"
+    stdin: "y"
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  when:
+    - hermes_mcp_agent_tools_registered.rc == 0
+    - hermes_mcp_agent_tools_url not in (hermes_mcp_agent_tools_registered.stdout | default(''))
+  notify: Restart hermes gateway
+
+# THE ANSWERS, one per line, and why each is what it is. `add` asks up to three things:
+#
+#   1. "Does this server require authentication? [Y/n]"  -> `y`
+#   2. "Enable all N tools? [Y/n/select]"                -> an EMPTY line, which means all
+#   3. nothing further: stdin is then at end-of-file, so any other question takes its default.
+#
+# The second answer is deliberately not `y`. If the connection fails, the question in that
+# position is instead "Save config anyway (you can test later)? [y/N]", and a `y` there would
+# leave a DISABLED registration behind that looks configured. An empty line takes that default —
+# no — and enables all tools in the ordinary case. `stdin_add_newline` supplies the empty line.
+#
+# `add` connects to the service and lists its tools before it saves anything, so this is also
+# the moment a wrong token, an undeployed service or a certificate not yet issued shows up.
+- name: Register the agent-tools service
+  ansible.builtin.command:
+    cmd: >-
+      timeout 120 {{ hermes_cli }} mcp add {{ hermes_mcp_agent_tools_name | quote }}
+      --url {{ hermes_mcp_agent_tools_url | quote }}
+      --auth header
+    stdin: "y\n"
+    stdin_add_newline: true
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  register: hermes_mcp_agent_tools_add
+  failed_when: false
+  when: >-
+    hermes_mcp_agent_tools_registered.rc != 0
+    or hermes_mcp_agent_tools_url not in (hermes_mcp_agent_tools_registered.stdout | default(''))
+  notify: Restart hermes gateway
+
+# --- check what it actually did ------------------------------------------------------------
+#
+# `add` exits 0 on most of its failures (it prints and returns), so its return code proves
+# nothing. Read the registration back instead.
+- name: Read the agent-tools registration back
+  ansible.builtin.command:
+    cmd: "timeout 60 {{ hermes_cli }} mcp get {{ hermes_mcp_agent_tools_name | quote }}"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  register: hermes_mcp_agent_tools_after
+  changed_when: false
+  failed_when: false
+
+- name: Refuse a registration that did not take
+  ansible.builtin.assert:
+    that:
+      - hermes_mcp_agent_tools_after.rc == 0
+      - hermes_mcp_agent_tools_url in (hermes_mcp_agent_tools_after.stdout | default(''))
+      - (hermes_mcp_agent_tools_after.stdout | default('')) is not search('Enabled:\s+no')
+    fail_msg: >-
+      "{{ hermes_mcp_agent_tools_name }}" is not registered, enabled, at
+      {{ hermes_mcp_agent_tools_url }}. `mcp add` saves nothing unless it can connect and list
+      tools, so the usual causes are: the service is not deployed or its certificate is not
+      issued yet; the token here is not the one in Doppler (401); or this Hermes version asked
+      for the token instead of reading {{ hermes_mcp_agent_tools_env_key | trim }} from .env.
+      What add said: {{ (hermes_mcp_agent_tools_add.stdout | default('(add was skipped)'))[-600:] }}
+      {{ (hermes_mcp_agent_tools_add.stderr | default(''))[-300:] }}
+    quiet: true
+
+# The token must be in `.env` and NOWHERE in config.yaml, which this role treats as a settings
+# file and which is not 0600. Upstream writes a `${...}` reference there; this confirms it did,
+# and that the reference names the variable the role actually wrote — a mismatch would send the
+# literal placeholder and be refused with 401 on every call. A verdict is printed, never a value.
+- name: Check where the token ended up
+  ansible.builtin.shell:
+    cmd: |
+      python3 -c '
+      import os, pathlib
+      text = pathlib.Path(os.environ["HERMES_CONFIG"]).read_text()
+      if os.environ["HERMES_AGENT_TOOLS_TOKEN"] in text:
+          print("LEAK")
+      elif "${" + os.environ["HERMES_AGENT_TOOLS_KEY"] + "}" not in text:
+          print("NOREF")
+      else:
+          print("OK")
+      '
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HERMES_CONFIG: "{{ hermes_data_dir }}/config.yaml"
+    HERMES_AGENT_TOOLS_TOKEN: "{{ hermes_mcp_agent_tools_token | trim }}"
+    HERMES_AGENT_TOOLS_KEY: "{{ hermes_mcp_agent_tools_env_key | trim }}"
+  register: hermes_mcp_agent_tools_where
+  changed_when: false
+  failed_when: false
+
+- name: Refuse a token written into config.yaml, or a reference to the wrong variable
+  ansible.builtin.assert:
+    that: hermes_mcp_agent_tools_where.stdout | trim == "OK"
+    fail_msg: >-
+      {{ hermes_mcp_agent_tools_where.stdout | trim | default('no verdict', true) }} —
+      LEAK: the bearer token is in config.yaml in the clear; remove the registration
+      (`hermes mcp remove {{ hermes_mcp_agent_tools_name }}`), rotate AGENT_TOOLS_TOKEN, and do
+      not re-run until the cause is understood.
+      NOREF: config.yaml does not reference ${ {{- hermes_mcp_agent_tools_env_key | trim -}} },
+      so this Hermes version derives a different variable name, or saved no auth header at all.
+      {{ (hermes_mcp_agent_tools_where.stderr | default(''))[-200:] }}
+    quiet: true
+
+# --- prove it answers ----------------------------------------------------------------------
+#
+# Every run, not only the one that registers: this drives Hermes's own client against the real
+# service, so it is also what notices a rotated token or a service that has gone away.
+#
+# WHAT IT DOES NOT PROVE. Each tool lists even when its own secrets are missing — by design, so
+# that one service's missing config cannot take the others down. A green run therefore means
+# "the service is up and accepts this token", and says nothing about the spreadsheet. The first
+# real `get_cleaning_timesheet` from a conversation is the first proof of that, and a role run
+# must never be the thing that writes the owner's sheet.
+- name: Probe the agent-tools service
+  ansible.builtin.command:
+    cmd: >-
+      timeout 120 {{ hermes_cli }} mcp get {{ hermes_mcp_agent_tools_name | quote }} --probe
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  register: hermes_mcp_agent_tools_probe
+  changed_when: false
+  failed_when: false
+
+- name: Refuse a service that does not list the tools the agent is expected to hold
+  ansible.builtin.assert:
+    that:
+      - hermes_mcp_agent_tools_probe.rc == 0
+      - >-
+        hermes_mcp_agent_tools_expect
+        | reject('in', hermes_mcp_agent_tools_probe.stdout | default('')) | list | length == 0
+    fail_msg: >-
+      The agent-tools service did not list:
+      {{ hermes_mcp_agent_tools_expect
+         | reject('in', hermes_mcp_agent_tools_probe.stdout | default('')) | join(', ')
+         | default('(probe failed)', true) }}.
+      {{ (hermes_mcp_agent_tools_probe.stdout | default(''))[:400] }}
+      {{ (hermes_mcp_agent_tools_probe.stderr | default(''))[:400] }}
+    quiet: true
+
+- name: Report the agent-tools service
+  ansible.builtin.debug:
+    msg: >-
+      MCP server "{{ hermes_mcp_agent_tools_name }}" -> {{ hermes_mcp_agent_tools_url }}
+      lists {{ hermes_mcp_agent_tools_expect | join(', ') }}. THE AGENT CAN NOW CALL THEM.
+      This proves the service and the token only — NOT that any tool's own backing (the
+      spreadsheet) is reachable; the first get_cleaning_timesheet in a conversation shows that.
