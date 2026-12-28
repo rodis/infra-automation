@@ -243,43 +243,51 @@ hermes_mcp_reconciler_launcher: "{{ hermes_mcp_reconciler_root }}/reconciler-mcp
 hermes_mcp_reconciler_expect_user: rods_recon_ro
 hermes_mcp_reconciler_dsn: "{{ lookup('env', 'RECONCILER_MYSQL_DSN') }}"
 
-# --- THE CLEANING TIMESHEET'S WRITE TOOL ---------------------------------------------------
+# --- THE AGENT-TOOLS SERVICE ---------------------------------------------------------------
 #
-# The first tool through which the agent WRITES anything: `record_cleaning_hours` puts one number
-# in one cell of the owner's spreadsheet. A second MCP server (`reconciler-timesheet-mcp`), not a
-# tool added to the reader above — the reader stays read-only by construction, and this one is a
-# separate process with a separate credential under a separate flag.
+# How the agent ACTS for a service, as opposed to looking at one. The tools themselves — today
+# `record_cleaning_hours`, which puts one number in one empty cell of the owner's spreadsheet —
+# run in Kubernetes, in aware-reconciler's `aware-agent-tools` Deployment. Logic, keys and
+# services live there (owner, 2026-12-27); this host holds a URL and a bearer token and nothing
+# else: no checkout, no venv, no launcher, no Google key, no process to supervise.
 #
-# OFF BY DEFAULT, AND NOT INFERRED FROM THE KEY'S PRESENCE. The reader, Telegram and the model
+# ONE registration for EVERY service. A later service registers its tools with that Deployment,
+# and here it costs one more name in `hermes_mcp_agent_tools_expect` — not a new task file, a new
+# token or a new AWX credential.
+#
+# OFF BY DEFAULT, AND NOT INFERRED FROM THE TOKEN'S PRESENCE. The reader, Telegram and the model
 # are each switched on by their credential existing. This is deliberately different: the plan
-# deploys the controller in dry run with this tool off for a week, with the key already in
-# place, so "the credential is there" must not mean "the agent may write". Until this is true
-# the agent cannot write the sheet whatever the owner types.
-hermes_mcp_timesheet_enabled: false
-hermes_mcp_timesheet_name: timesheet
+# runs the controller in dry run for a week with the token in place and the tools unregistered,
+# so "the credential is there" must not mean "the agent may act". Until this is true the agent
+# cannot write anything, whatever the owner types.
+hermes_mcp_agent_tools_enabled: false
+hermes_mcp_agent_tools_name: agent-tools
+hermes_mcp_agent_tools_url: https://agent-tools.prod.rods.me/mcp
 
-# It reuses the reader's checkout and virtualenv — same repo, same commit, one install — so it
-# needs `hermes_mcp_reconciler_enabled` and a `hermes_mcp_reconciler_ref` that already contains
-# the entry point. The role checks both rather than assuming them.
-hermes_mcp_timesheet_entrypoint: "{{ hermes_mcp_reconciler_venv }}/bin/reconciler-timesheet-mcp"
-hermes_mcp_timesheet_env: "{{ hermes_mcp_reconciler_root }}/timesheet.env"
-hermes_mcp_timesheet_launcher: "{{ hermes_mcp_reconciler_root }}/reconciler-timesheet-mcp"
+# The tools a run REQUIRES the service to list, and it fails if one is missing. A list so that
+# the second service adds a line here rather than an assertion in the tasks.
+#
+# Listing proves the service is up and the token is accepted, and nothing more: each tool lists
+# even when its own secrets are missing (one service's missing config must not take the others
+# down), so a green run says nothing about whether the sheet can be written.
+hermes_mcp_agent_tools_expect:
+  - get_cleaning_timesheet
+  - record_cleaning_hours
 
-# The tool reads its configuration — work days, timezone, header names — from the SAME object
-# the operator applies, in the checkout. One authored copy; no second config here to drift.
-hermes_mcp_timesheet_config: >-
-  {{ hermes_mcp_reconciler_checkout }}/deploy/operator/cleaningtimesheet-home.yml
-# Written to the tool's env file as CLEANING_TIMESHEET_OBJECT — set explicitly, an absolute path,
-# for the reason RECONCILER_PROCESSES_DIR is: nothing should depend on how the package was
-# installed.
+# The bearer token, from the AWX credential. The service refuses to start with fewer than 32
+# characters and the role refuses to register with fewer, for the same reason.
+hermes_mcp_agent_tools_token: "{{ lookup('env', 'AGENT_TOOLS_TOKEN') }}"
 
-# The service-account key and the spreadsheet id, both from the AWX credential. The tool accepts
-# the key as the raw JSON document or as single-line base64 of it, told apart by the first
-# character; the role passes through whichever it is given and checks it either way.
-# The id is not a secret in the usual sense, but both repos involved are public and it names the
-# owner's private file, so it travels with the key and is never written here.
-hermes_mcp_timesheet_sa_json: "{{ lookup('env', 'GOOGLE_SHEETS_SA_JSON') }}"
-hermes_mcp_timesheet_spreadsheet_id: "{{ lookup('env', 'CLEANING_SPREADSHEET_ID') }}"
+# WHERE THE TOKEN LIVES ON THE HOST IS HERMES'S CHOICE, NOT OURS. `hermes mcp add --auth header`
+# has no flag that takes a token. It derives an env var name from the server name — upstream's
+# `_env_key_for_server`: `MCP_<NAME, upper-cased, anything not [A-Za-z0-9_] turned to _>_API_KEY`
+# — and, if that variable is already set, writes only the template
+# `Authorization: Bearer ${MCP_..._API_KEY}` into config.yaml and never asks. So the role puts
+# the token in `.env` under that name BEFORE registering. This mirrors the derivation rather
+# than hard-coding its result, so renaming the server cannot leave the two out of step; the
+# tasks then check config.yaml references this exact name.
+hermes_mcp_agent_tools_env_key: >-
+  MCP_{{ hermes_mcp_agent_tools_name | upper | regex_replace('[^A-Z0-9_]', '_') }}_API_KEY
 
 # --- the routes the RECONCILER posts to ----------------------------------------------------
 #

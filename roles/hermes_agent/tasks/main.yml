@@ -68,6 +68,22 @@
     run_once: true
     when: hermes_telegram_enabled | bool
 
+  # Here and not in mcp_agent_tools.yml, because the token is written into `.env` by the template
+  # below, long before that file is included: an empty one would already be on disk by then.
+  - name: Refuse to register agent tools with no token
+    ansible.builtin.assert:
+      that:
+        - hermes_mcp_agent_tools_token | trim | length >= 32
+        - (hermes_mcp_agent_tools_env_key | trim) is match('^MCP_[A-Z0-9_]+_API_KEY$')
+      fail_msg: >-
+        AGENT_TOOLS_TOKEN is missing or shorter than 32 characters (it comes from the AWX
+        credential on the job template; the service itself refuses to start with a shorter one),
+        or hermes_mcp_agent_tools_name does not yield a usable variable name.
+      quiet: true
+    no_log: true
+    run_once: true
+    when: hermes_mcp_agent_tools_enabled | bool
+
   # --- the host ------------------------------------------------------------------------------
 
   # The installer needs git/curl/tar/sha256sum, and on glibc Linux it installs libatomic1 itself
@@ -398,11 +414,11 @@
     ansible.builtin.include_tasks: mcp_reconciler.yml
     when: hermes_mcp_reconciler_enabled | bool
 
-  # After the reader, because it runs from the reader's checkout and virtualenv. Its own flag,
-  # default false, and NOT implied by the key being present — see the defaults.
-  - name: Register the cleaning timesheet's MCP write tool
-    ansible.builtin.include_tasks: mcp_timesheet.yml
-    when: hermes_mcp_timesheet_enabled | bool
+  # Independent of the reader: nothing here runs on this host. Its own flag, default false, and
+  # NOT implied by the token being present — see the defaults.
+  - name: Register the agent-tools service
+    ansible.builtin.include_tasks: mcp_agent_tools.yml
+    when: hermes_mcp_agent_tools_enabled | bool
 
   - name: Register the reconciler's webhook routes
     ansible.builtin.include_tasks: webhook_routes.yml
