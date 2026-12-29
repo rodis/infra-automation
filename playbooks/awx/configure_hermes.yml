@@ -81,8 +81,14 @@
     # Deployment, and an allow-list that only knows the current node turns a routine drain into a
     # silently broken gate. The control-plane nodes are tainted and the pod tolerates nothing, so
     # it can never land there.
+    #
+    # These are typed by hand and nothing ties them to the cluster. k8s-east-node-1 was rebuilt
+    # with a new address (.111 -> .122) and this list was not touched: the controller's posts
+    # were dropped at the firewall until 2026-12-29. WHEN A WORKER IS REBUILT, CHANGE ITS LINE
+    # HERE and re-run this playbook and the install. The role removes the rule of an address that
+    # left the list (tasks/webhook_firewall_prune.yml).
     hermes_webhook_allow_from:
-      - 208.113.130.111   # k8s-east-node-1
+      - 208.113.130.122   # k8s-east-node-1 (was .111 until its rebuild)
       - 208.113.133.205   # k8s-north-node-1
       - 208.113.130.204   # k8s-north-node-2
 

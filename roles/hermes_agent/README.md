@@ -142,6 +142,15 @@ Nothing secret is in this repo. `.env` is written `0600` under `no_log`.
 DreamHost cloud, which has no security groups, so ufw is the only network control between the agent
 and the internet.
 
+**The list is the whole truth about that port.** The role adds a rule for each address in it and
+removes any other rule that admits an address to the webhook port over tcp
+(`tasks/webhook_firewall_prune.yml`), whoever added it. Before 2026-12-29 it only added: a worker
+was rebuilt with a new address, the list in `playbooks/awx/configure_hermes.yml` still named the
+old one, and the controller's posts were dropped while the old address stayed admitted. The
+addresses are typed by hand there and nothing ties them to the cluster, so **a rebuilt worker
+means editing that list**. A test that posts from the host itself goes over loopback and proves
+nothing about this.
+
 **TLS is not handled here** (owner, 2026-12-09: "TLS later"). The webhook is plain HTTP carrying an
 HMAC signature — integrity, not confidentiality. Until a reverse-proxy verb exists, treat the
 payloads as readable in transit and keep the allow-list tight.

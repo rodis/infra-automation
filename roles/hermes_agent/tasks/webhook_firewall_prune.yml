@@ -1,0 +1,75 @@
+---
+# The allow task in main.yml only ever ADDS. That was found out on 2026-12-29: k8s-east-node-1 was
+# rebuilt with a new address, the list still named the old one, and the controller's posts were
+# dropped — while the old address, now somebody else's, was still admitted to the agent's port.
+# Correcting the list fixes the first half; this file is the second half.
+#
+# `hermes_webhook_allow_from` is the whole truth about who may reach the webhook port: any ufw
+# rule that admits another address to that port over tcp is removed, whoever added it. Rules for
+# other ports, and deny rules, are not looked at.
+#
+# It reads `ufw show added`, which prints each rule as the command that would add it, rather than
+# the table of `ufw status`. Runs AFTER the allow task, so the list is already in place, and that
+# is also its safety catch: if not every listed address can be found in what ufw prints, this
+# file does not understand the output and removes nothing.
+
+- name: Read the rules ufw holds
+  ansible.builtin.command:
+    cmd: ufw show added
+  register: hermes_ufw_added
+  changed_when: false
+
+- name: Work out who is admitted to the webhook port
+  ansible.builtin.set_fact:
+    hermes_ufw_wanted: "{{ hermes_webhook_allow_from | map('string') | map('regex_replace', '/32$', '') | list }}"
+    hermes_ufw_admitted: >-
+      {{ hermes_ufw_added.stdout_lines
+         | select('match', '^ufw allow ')
+         | select('search', ' port ' ~ hermes_webhook_port ~ '( |$)')
+         | select('search', ' proto tcp( |$)')
+         | select('search', ' from \S+')
+         | map('regex_replace', '^.* from (\S+).*$', '\1')
+         | map('regex_replace', '/32$', '')
+         | unique | list }}
+
+- name: Refuse to remove anything from rules that cannot be read
+  ansible.builtin.assert:
+    that: hermes_ufw_wanted | difference(hermes_ufw_admitted) | length == 0
+    fail_msg: >-
+      The allow rules were just added, but `ufw show added` does not show
+      {{ hermes_ufw_wanted | difference(hermes_ufw_admitted) | join(', ') }} on port
+      {{ hermes_webhook_port }}. Either ufw prints its rules in a form this file does not read, or
+      the rule was not added. Nothing was removed. Look at `ufw show added` on the host.
+    quiet: true
+
+- name: Remove webhook rules for addresses no longer in the list
+  ansible.builtin.command:
+    cmd: ufw delete allow from {{ item }} to any port {{ hermes_webhook_port }} proto tcp
+  loop: "{{ hermes_ufw_admitted | difference(hermes_ufw_wanted) }}"
+
+- name: Read the rules again
+  ansible.builtin.command:
+    cmd: ufw show added
+  register: hermes_ufw_after
+  changed_when: false
+
+- name: The webhook port admits the list and nothing else
+  vars:
+    hermes_ufw_left: >-
+      {{ hermes_ufw_after.stdout_lines
+         | select('match', '^ufw allow ')
+         | select('search', ' port ' ~ hermes_webhook_port ~ '( |$)')
+         | select('search', ' proto tcp( |$)')
+         | select('search', ' from \S+')
+         | map('regex_replace', '^.* from (\S+).*$', '\1')
+         | map('regex_replace', '/32$', '')
+         | unique | list }}
+  ansible.builtin.assert:
+    that: hermes_ufw_left | symmetric_difference(hermes_ufw_wanted) | length == 0
+    fail_msg: >-
+      After the run, port {{ hermes_webhook_port }} is open to
+      {{ hermes_ufw_left | sort | join(', ') }} and the list is
+      {{ hermes_ufw_wanted | sort | join(', ') }}. A rule this file tried to remove is still there
+      (ufw matches a delete by the rule's exact shape). Remove it by hand: `ufw status numbered`,
+      then `ufw delete <number>`.
+    success_msg: "port {{ hermes_webhook_port }} is open to {{ hermes_ufw_wanted | sort | join(', ') }} only"
