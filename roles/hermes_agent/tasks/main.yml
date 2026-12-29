@@ -343,6 +343,12 @@
     changed_when: "'Skipping' not in hermes_ufw.stdout"
     when: hermes_webhook_enabled | bool
 
+  # The task above only adds. An address that left the list must lose its rule too, or a rebuilt
+  # node's old address stays admitted for good.
+  - name: Remove webhook rules for addresses that left the list
+    ansible.builtin.include_tasks: webhook_firewall_prune.yml
+    when: hermes_webhook_enabled | bool
+
   # The Webapp listens on 0.0.0.0 so that its sign-in gate is active (see the comment beside
   # `hermes_webapp_host`). This is what keeps that from meaning "on the internet": the only route
   # in is an SSH tunnel, which arrives on loopback inside the box and never crosses this rule.
