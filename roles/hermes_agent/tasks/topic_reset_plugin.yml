@@ -1,0 +1,97 @@
+---
+# The plugin that resets a topic's session when the reconciler posts to that topic's reset route
+# (see "RESET routes" in the defaults, and files/topic_session_reset/__init__.py).
+#
+# Included BEFORE the topic routes are converged, so a reset route is never opened on a host
+# that does not have the plugin. If it were, nothing would break: that is the case the route's
+# `deliver: log` exists for.
+#
+# HOW A PLUGIN IS INSTALLED IN HERMES, as proven on this host on 2026-12-30 (2e0157dd93):
+# a directory `~/.hermes/plugins/<name>/` holding `plugin.yaml` and an `__init__.py` with
+# `register(ctx)`, then `hermes plugins enable <name>`. The plugin declares no capability, so
+# enabling asks for no consent, and the running gateway loads it without a restart.
+#
+# `config.yaml` IS READ HERE AND NEVER WRITTEN. `plugins.enabled` is a list, and whether a name
+# is in it is asked of the file, parsed on the controller, because nothing in the CLI answers
+# that in a form worth parsing. The write is `hermes plugins enable`, Hermes's own verb.
+
+- name: Create the topic-reset plugin's directory
+  ansible.builtin.file:
+    path: "{{ hermes_topic_reset_plugin_dir }}"
+    state: directory
+    owner: "{{ hermes_user }}"
+    group: "{{ hermes_group }}"
+    mode: "0750"
+
+# A gateway that already imported the old file goes on running it, so a change here needs the
+# restart. The loaded check at the end of the role runs after that restart.
+- name: Put the topic-reset plugin in place
+  ansible.builtin.copy:
+    src: "{{ role_path }}/files/topic_session_reset/{{ item }}"
+    dest: "{{ hermes_topic_reset_plugin_dir }}/{{ item }}"
+    owner: "{{ hermes_user }}"
+    group: "{{ hermes_group }}"
+    mode: "0640"
+  loop:
+    - plugin.yaml
+    - __init__.py
+  notify: Restart hermes gateway
+
+# The plugin reads this on every webhook delivery, so a changed list needs no restart. With no
+# reset route converged the list is empty and the plugin acts on nothing.
+- name: Tell the plugin which routes are reset routes
+  ansible.builtin.copy:
+    content: "{{ {'routes': hermes_topic_reset_routes} | to_json }}\n"
+    dest: "{{ hermes_topic_reset_plugin_dir }}/settings.json"
+    owner: "{{ hermes_user }}"
+    group: "{{ hermes_group }}"
+    mode: "0640"
+
+# `no_log`: the file holds no secret, but it holds the group's chat id, and a registered result
+# is printed whole under -v.
+- name: Read which plugins are enabled
+  ansible.builtin.slurp:
+    src: "{{ hermes_data_dir }}/config.yaml"
+  become: true
+  become_user: "{{ hermes_user }}"
+  register: hermes_topic_reset_cfg
+  no_log: true
+
+- name: Enable the topic-reset plugin
+  ansible.builtin.command:
+    argv:
+      - timeout
+      - "120"
+      - "{{ hermes_cli }}"
+      - plugins
+      - enable
+      - "{{ hermes_topic_reset_plugin_name }}"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  register: hermes_topic_reset_enable
+  when: >-
+    hermes_topic_reset_plugin_name not in
+    ((((hermes_topic_reset_cfg.content | b64decode | from_yaml) or {}).plugins | default({}, true)).enabled | default([], true))
+
+- name: Read the enabled plugins back
+  ansible.builtin.slurp:
+    src: "{{ hermes_data_dir }}/config.yaml"
+  become: true
+  become_user: "{{ hermes_user }}"
+  register: hermes_topic_reset_cfg_after
+  no_log: true
+
+- name: Refuse a plugin that did not reach the enabled list
+  ansible.builtin.assert:
+    that: >-
+      hermes_topic_reset_plugin_name in
+      ((((hermes_topic_reset_cfg_after.content | b64decode | from_yaml) or {}).plugins | default({}, true)).enabled | default([], true))
+    fail_msg: >-
+      `hermes plugins enable {{ hermes_topic_reset_plugin_name }}` ran and plugins.enabled in
+      config.yaml does not list it, so no topic's session will be reset.
+      {{ (hermes_topic_reset_enable.stdout | default(''))[-400:] }}
+      {{ (hermes_topic_reset_enable.stderr | default(''))[-400:] }}
+    quiet: true

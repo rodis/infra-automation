@@ -1,0 +1,12 @@
+name: topic-session-reset
+label: Topic session reset
+kind: standalone
+version: 1.0.0
+description: >
+  Resets the session of a Telegram topic when the reconciler posts to that topic's reset route,
+  and drops the delivery: no model run, nothing sent. Acts only on the routes named in
+  settings.json beside it, which roles/hermes_agent in infra-automation writes. Every other
+  delivery passes untouched.
+author: infra-automation (roles/hermes_agent)
+provides_hooks:
+  - pre_gateway_dispatch

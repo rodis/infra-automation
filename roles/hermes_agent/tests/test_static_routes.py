@@ -115,13 +115,30 @@ def main():
 
     R = BASE + "cleaning-hours."
     keys = lambda calls: [(c[0], c[1][len(BASE):]) for c in calls]
+    # the writes to ONE route: "cleaning-hours." must not also match "cleaning-hours-reset."
+    of = lambda calls, name: [(a, k) for a, k in keys(calls) if k.startswith(name + ".")]
+    X = BASE + "cleaning-hours-reset."
 
     # 1. a fresh route: closed first, topic before delivery, opened last
     rc, calls, state, out = run()
     want = [("set", "cleaning-hours." + k) for k in ("enabled", "deliver_extra.message_thread_id",
             "deliver_extra.chat_id", "mirror_to_session", "prompt", "deliver", "deliver_only", "enabled")]
-    check("fresh route is written in the safe order", rc == 0 and keys(calls) == want, (keys(calls), out))
-    check("it is closed first and opened last", calls and calls[0][2] == "false" and calls[-1][2] == "true", calls)
+    check("fresh route is written in the safe order", rc == 0 and of(calls, "cleaning-hours") == want, (keys(calls), out))
+    hours = [c for c in calls if c[1].startswith(R)]
+    check("it is closed first and opened last", hours and hours[0][2] == "false" and hours[-1][2] == "true", calls)
+
+    # 1b. its topic's reset route is built in the same run, in the only shape that is safe
+    check("the reset route is written in the same safe order",
+          of(calls, "cleaning-hours-reset") == [(a, k.replace("cleaning-hours.", "cleaning-hours-reset.")) for a, k in want], keys(calls))
+    check("the reset route is an agent-run route that delivers to a log and is not mirrored",
+          state.get(X + "deliver") == "log" and state.get(X + "deliver_only") is False
+          and state.get(X + "mirror_to_session") is False and state.get(X + "enabled") is True, state)
+    check("the reset route carries its topic's thread id and chat, one copy of each",
+          state.get(X + "deliver_extra.message_thread_id") == 731 and state.get(X + "deliver_extra.chat_id") == -1001234567890, state)
+    check("the reset route's prompt asks for nothing and renders nothing",
+          "{" not in state.get(X + "prompt", "{") and "Do not call any tool" in state[X + "prompt"]
+          and "do not send any message" in state[X + "prompt"] and "\n" not in state[X + "prompt"], state.get(X + "prompt"))
+    check("the mirror check counts only the mirrored routes", "Refuse a mirror flag stored as text" in out and rc == 0, out)
     check("the leaves hold what was asked for", state.get(R + "deliver_extra.message_thread_id") == 731
           and state.get(R + "deliver_extra.chat_id") == -1001234567890 and state.get(R + "mirror_to_session") is True
           and state.get(R + "deliver") == "telegram" and state.get(R + "enabled") is True
@@ -142,8 +159,11 @@ def main():
     # 3. one leaf changes: close, that leaf, open
     rc, calls, state, out = run(thread="812")
     check("a changed thread id is closed, set, opened",
-          rc == 0 and keys(calls) == [("set", "cleaning-hours.enabled"), ("set", "cleaning-hours.deliver_extra.message_thread_id"),
+          rc == 0 and of(calls, "cleaning-hours") == [("set", "cleaning-hours.enabled"), ("set", "cleaning-hours.deliver_extra.message_thread_id"),
                                       ("set", "cleaning-hours.enabled")] and state[R + "deliver_extra.message_thread_id"] == 812, (calls, out))
+    check("the reset route follows its topic's new thread id",
+          of(calls, "cleaning-hours-reset") == [("set", "cleaning-hours-reset.enabled"), ("set", "cleaning-hours-reset.deliver_extra.message_thread_id"),
+                                                ("set", "cleaning-hours-reset.enabled")] and state[X + "deliver_extra.message_thread_id"] == 812, (calls, out))
 
     # 4. no thread id: refused before anything is touched
     for bad, why in (("", "empty"), ("1", "General"), ("abc", "not a number"), ("73 1", "has a space")):
@@ -173,9 +193,11 @@ def main():
 
     # 8. removal by name
     reset(); run()
-    rc, calls, state, out = run(hermes_webhook_static_routes=[], hermes_webhook_static_routes_absent=["cleaning-hours"])
-    check("a route declared absent is unset and the gateway restarted",
-          rc == 0 and calls == [["unset", BASE + "cleaning-hours"]] and state == {} and "restart" in out, (calls, state, out))
+    rc, calls, state, out = run(hermes_webhook_static_routes=[],
+                                hermes_webhook_static_routes_absent=["cleaning-hours", "cleaning-hours-reset"])
+    check("routes declared absent are unset and the gateway restarted",
+          rc == 0 and calls == [["unset", BASE + "cleaning-hours"], ["unset", BASE + "cleaning-hours-reset"]]
+          and state == {} and "restart" in out, (calls, state, out))
 
     # 9. a prompt `config set` would parse as YAML is refused
     reset()
@@ -229,6 +251,36 @@ def main():
     rc, calls, state, out = run(pay="731")
     check("hours and pay in the same topic is refused and nothing is written",
           rc != 0 and calls == [] and "need two topics" in out, (calls, out))
+
+    # 13. the pay topic has its own reset route, on the pay topic's thread
+    reset()
+    rc, calls, state, out = run(pay="902")
+    Y = BASE + "cleaning-pay-reset."
+    check("each topic's reset route carries that topic's thread id",
+          rc == 0 and state.get(X + "deliver_extra.message_thread_id") == 731 and state.get(Y + "deliver_extra.message_thread_id") == 902
+          and state.get(Y + "deliver") == "log" and state.get(Y + "mirror_to_session") is False and state.get(Y + "enabled") is True, (state, out))
+    reset()
+    rc, calls, state, out = run(thread=None, pay="902")
+    check("pay topic alone: its reset route exists and the hours one does not",
+          rc == 0 and state.get(Y + "enabled") is True and not any("cleaning-hours" in k for k in state), (state, out))
+
+    # 14. a reset route in any other shape is refused before anything is written
+    safe = {"name": "x-reset", "thread_id": "731", "reset": True, "deliver": "log", "mirror": False, "prompt": "Reply OK."}
+    for why, change in (("delivers to telegram", {"deliver": "telegram"}), ("has no deliver, so telegram", {"deliver": None}),
+                        ("is mirrored", {"mirror": True}), ("is deliver_only", {"deliver_only": True}),
+                        ("has an empty thread id", {"thread_id": ""}), ("names General", {"thread_id": "1"})):
+        reset()
+        bad = {k: v for k, v in {**safe, **change}.items() if v is not None}
+        rc, calls, state, out = run(hermes_webhook_static_routes=[bad])
+        check("a reset route that %s is refused and nothing is written" % why, rc != 0 and calls == [] and state == {}, (calls, out))
+    reset()
+    rc, calls, state, out = run(hermes_webhook_static_routes=[safe])
+    check("the same route in the safe shape is built", rc == 0 and state.get(BASE + "x-reset.enabled") is True, out)
+    for why, bad in (("an unknown deliver", {"name": "x", "thread_id": "731", "prompt": "Hello.", "deliver": "slack"}),
+                     ("deliver_only to a log", {"name": "x", "thread_id": "731", "prompt": "Hello.", "deliver": "log", "deliver_only": True})):
+        reset()
+        rc, calls, state, out = run(hermes_webhook_static_routes=[bad])
+        check("%s is refused, because it would keep the listener down" % why, rc != 0 and calls == [], (calls, out))
 
     shutil.rmtree(work, ignore_errors=True)
     print("\n%d failed" % len(failures) if failures else "\nall passed")

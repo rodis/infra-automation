@@ -61,6 +61,43 @@
     label: "{{ item.name | default('?') }}"
   run_once: true
 
+# What a route may deliver to, and the one combination upstream refuses at startup:
+# `deliver_only` on a route that delivers to a log keeps the WHOLE listener down.
+- name: Refuse a delivery setting the listener would not start with
+  ansible.builtin.assert:
+    that:
+      - (item.deliver | default('telegram')) in ['telegram', 'log']
+      - not ((item.deliver_only | default(false) | bool) and (item.deliver | default('telegram')) == 'log')
+    fail_msg: >-
+      Static route "{{ item.name }}" has deliver "{{ item.deliver | default('telegram') }}"
+      {{ 'with deliver_only' if (item.deliver_only | default(false) | bool) else '' }}. A topic
+      route delivers to `telegram` or to `log`, and Hermes refuses to start its webhook listener
+      on a deliver_only route that delivers to a log, which silences every route.
+    quiet: true
+  loop: "{{ hermes_webhook_topic_routes }}"
+  loop_control:
+    label: "{{ item.name }}"
+  run_once: true
+
+# A reset route is safe ONLY in this shape (see the defaults): an agent-run route, so that the
+# plugin's hook sees it; delivering to a log and not mirrored, so that when the plugin is
+# missing or broken and the prompt runs after all, nothing reaches the topic.
+- name: Refuse a reset route that could speak in its topic
+  ansible.builtin.assert:
+    that:
+      - (item.deliver | default('telegram')) == 'log'
+      - not (item.deliver_only | default(false) | bool)
+      - not (item.mirror | default(true) | bool)
+    fail_msg: >-
+      Reset route "{{ item.name }}" is refused: a route marked `reset` must have `deliver: log`,
+      `mirror: false` and no `deliver_only`. Otherwise a post to it, on a day the plugin is not
+      loaded, would run its prompt and put the answer in the topic.
+    quiet: true
+  loop: "{{ hermes_webhook_topic_routes | selectattr('reset', 'defined') | selectattr('reset') | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+  run_once: true
+
 # Two conversations must not share a topic (owner, 2026-12-28): the hours question and the
 # payment question are answered with a number and with a yes, and a session that holds both
 # cannot tell which one a bare reply belongs to — the same failure General had.
@@ -130,6 +167,10 @@
 # reads back identically through `config get` and silently means "no mirror" — the answering
 # session then never sees the question, which is half of what the topic is for. So look at how
 # it was actually stored. A verdict is printed, never the file.
+#
+# Only the routes that ARE mirrored are counted. A reset route is not, and a `false` stored as
+# text does no harm: anything that is not the boolean true means no mirror, which is what a
+# reset route wants.
 - name: Check the mirror flag was stored as a boolean
   ansible.builtin.shell:
     cmd: |
@@ -144,7 +185,9 @@
   become_user: "{{ hermes_user }}"
   environment:
     HERMES_CONFIG: "{{ hermes_data_dir }}/config.yaml"
-    HERMES_WANT: "{{ hermes_webhook_topic_routes | length }}"
+    HERMES_WANT: >-
+      {{ hermes_webhook_topic_routes | rejectattr('mirror', 'defined') | list | length
+         + hermes_webhook_topic_routes | selectattr('mirror', 'defined') | selectattr('mirror') | list | length }}
   register: hermes_static_mirror_check
   changed_when: false
   failed_when: false
@@ -153,7 +196,7 @@
   ansible.builtin.assert:
     that: hermes_static_mirror_check.stdout | trim == "OK"
     fail_msg: >-
-      {{ hermes_static_mirror_check.stdout | trim | default('no verdict', true) }} static routes
+      {{ hermes_static_mirror_check.stdout | trim | default('no verdict', true) }} mirrored routes
       have `mirror_to_session: true` as an unquoted boolean in config.yaml. A quoted or missing
       one means the question is delivered and the topic's session never learns it was asked.
       {{ (hermes_static_mirror_check.stderr | default(''))[-200:] }}
@@ -175,9 +218,11 @@
   ansible.builtin.debug:
     msg: >-
       static routes:
-      {% for r in hermes_webhook_topic_routes %}{{ r.name }} -> telegram
-      {{ hermes_telegram_home_channel }} topic {{ r.thread_id }}
+      {% for r in hermes_webhook_topic_routes %}{{ r.name }} ->
+      {% if r.reset | default(false) | bool %}resets the session of topic {{ r.thread_id }}
+      (dropped by the plugin; a log, never the topic, if the plugin is not loaded)
+      {%- else %}telegram {{ hermes_telegram_home_channel }} topic {{ r.thread_id }}
       ({{ 'template sent as written, no model' if r.deliver_only | default(false) | bool else 'agent run' }},
-      mirrored into its session){{ '' if loop.last else '; ' }}{% endfor %}.
+      mirrored into its session){% endif %}{{ '' if loop.last else '; ' }}{% endfor %}.
       A deleted or renumbered topic falls back to General with only a warning in gateway.log —
       nothing here can detect that.

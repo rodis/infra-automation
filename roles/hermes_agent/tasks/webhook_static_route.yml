@@ -37,12 +37,16 @@
         want: "{{ hermes_route.thread_id | string | trim }}"
       - key: deliver_extra.chat_id
         want: "{{ hermes_telegram_home_channel | string | trim }}"
+      # Per route, default on. A reset route sets `mirror: false`: it delivers nothing, so there
+      # is nothing to mirror. Always written, so a route cannot keep a stale `true`.
       - key: mirror_to_session
-        want: "true"
+        want: "{{ 'true' if (hermes_route.mirror | default(true) | bool) else 'false' }}"
       - key: prompt
         want: "{{ hermes_route.prompt | trim }}"
+      # Per route, default `telegram`. `log` is what a reset route uses: if its prompt ever
+      # runs, the answer goes to gateway.log and not into the topic.
       - key: deliver
-        want: telegram
+        want: "{{ hermes_route.deliver | default('telegram') }}"
       # Always written, false included, so a route cannot keep a stale `true` from an earlier
       # shape and silently stop running the agent.
       - key: deliver_only

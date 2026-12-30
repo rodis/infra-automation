@@ -1,0 +1,56 @@
+---
+# Has the RUNNING gateway loaded the topic-reset plugin? Included at the very end of the role,
+# after its handlers have run, so this looks at the gateway that will actually serve the posts,
+# the restarted one included.
+#
+# The plugin writes its process id into `registered.json` beside itself whenever it is loaded,
+# and drops the ids of processes that are gone. A `hermes` CLI command loads plugins too, so
+# only the gateway's own process id counts: that is the unit's MainPID.
+#
+# WHAT THIS DOES NOT CHECK: that a reset still works. A Hermes upgrade that renames what the
+# plugin reaches for leaves it loaded, and every reset then fails into `resets.jsonl` and the
+# gateway's log while the POST is still answered 202. The owner accepted that on 2026-12-30:
+# Hermes is never updated by hand, so an upgrade is a deliberate event, and the thing to do
+# after one is to look at the next reset.
+
+- name: Read the gateway's process id
+  ansible.builtin.command:
+    cmd: systemctl show --property MainPID --value {{ hermes_unit | quote }}
+  register: hermes_topic_reset_pid
+  changed_when: false
+
+- name: Wait for the running gateway to load the topic-reset plugin
+  ansible.builtin.command:
+    cmd: cat {{ (hermes_topic_reset_plugin_dir ~ '/registered.json') | quote }}
+  become: true
+  become_user: "{{ hermes_user }}"
+  register: hermes_topic_reset_registered
+  changed_when: false
+  failed_when: false
+  until: >-
+    (hermes_topic_reset_pid.stdout | trim) in
+    ((hermes_topic_reset_registered.stdout | default('', true) | trim | default('{}', true) | from_json).keys() | list)
+  retries: "{{ hermes_topic_reset_loaded_retries | default(12) }}"
+  delay: "{{ hermes_topic_reset_loaded_delay | default(5) }}"
+
+- name: Refuse a gateway that has not loaded the topic-reset plugin
+  ansible.builtin.assert:
+    that: >-
+      (hermes_topic_reset_pid.stdout | trim) in
+      ((hermes_topic_reset_registered.stdout | default('', true) | trim | default('{}', true) | from_json).keys() | list)
+    fail_msg: >-
+      The topic-reset plugin is installed and enabled, and the running gateway
+      (pid {{ hermes_topic_reset_pid.stdout | trim }}) has not loaded it:
+      {{ hermes_topic_reset_plugin_dir }}/registered.json lists
+      {{ hermes_topic_reset_registered.stdout | default('', true) | trim | default('nothing', true) }}.
+      Until it does, a post to a reset route resets nothing. It also says nothing in the topic:
+      the route delivers to a log. Look for the plugin's name in the gateway's log.
+    quiet: true
+
+- name: Report the topic-reset plugin
+  ansible.builtin.debug:
+    msg: >-
+      topic-reset plugin loaded by the running gateway (pid {{ hermes_topic_reset_pid.stdout | trim }});
+      it acts on: {{ hermes_topic_reset_routes | join(', ') | default('no route', true) }}.
+      Loaded is all this proves. Whether a reset works shows in
+      {{ hermes_topic_reset_plugin_dir }}/resets.jsonl after the next one.
