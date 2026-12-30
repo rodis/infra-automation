@@ -1,0 +1,49 @@
+---
+# One gateway restart, then proof that it came back: the webhook answers and Telegram is
+# connected. Both checks are the role's (tasks/main.yml), for the role's reason: a gateway can be
+# green in systemd and deaf.
+
+- name: Restart the gateway
+  ansible.builtin.systemd:
+    name: "{{ probe_unit }}"
+    state: restarted
+  when: not (probe_offline | bool)
+
+- name: Wait for the webhook to answer
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ hermes_webhook_port }}/health"
+    return_content: true
+  register: probe_health
+  until: probe_health.status == 200
+  retries: 30
+  delay: 5
+  changed_when: false
+
+- name: Wait for Telegram to connect
+  ansible.builtin.command:
+    cmd: cat {{ (hermes_data_dir ~ '/gateway_state.json') | quote }}
+  become: true
+  become_user: "{{ hermes_user }}"
+  register: probe_gw_state
+  changed_when: false
+  failed_when: false
+  until: >-
+    ((probe_gw_state.stdout | default('{}', true) | from_json).platforms
+      | default({})).get('telegram', {}).get('state', '') == 'connected'
+  retries: 24
+  delay: 5
+  when: not (probe_offline | bool)
+
+- name: Refuse a gateway that came back without Telegram
+  ansible.builtin.assert:
+    that: >-
+      ((probe_gw_state.stdout | default('{}', true) | from_json).platforms
+        | default({})).get('telegram', {}).get('state', '') == 'connected'
+    fail_msg: >-
+      The gateway restarted and Telegram never reached `connected` in
+      {{ hermes_data_dir }}/gateway_state.json. The owner cannot be heard until it does.
+    quiet: true
+  when: not (probe_offline | bool)
+
+- name: Read the gateway's new process id
+  ansible.builtin.include_tasks: gateway.yml

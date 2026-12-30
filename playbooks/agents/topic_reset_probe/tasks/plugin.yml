@@ -1,0 +1,112 @@
+---
+# The throwaway plugin: a directory under ~/.hermes/plugins owned by the service user, then
+# `hermes plugins enable`. The plugin declares no capability, so enabling asks for no consent.
+
+- name: Refuse an unknown reset method
+  ansible.builtin.assert:
+    that: probe_method in ['funnel', 'store']
+    fail_msg: probe_method is "funnel" (the gateway's own /new path) or "store". Got "{{ probe_method }}".
+    quiet: true
+
+- name: Create the plugin directory
+  ansible.builtin.file:
+    path: "{{ probe_plugin_dir }}"
+    state: directory
+    owner: "{{ hermes_user }}"
+    group: "{{ hermes_group }}"
+    mode: "0750"
+
+- name: Put the plugin in place
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/files/plugin/{{ item }}"
+    dest: "{{ probe_plugin_dir }}/{{ item }}"
+    owner: "{{ hermes_user }}"
+    group: "{{ hermes_group }}"
+    mode: "0640"
+  loop:
+    - plugin.yaml
+    - __init__.py
+  register: probe_plugin_files
+
+# Read by the plugin on every probe delivery, so changing the method needs no restart.
+- name: Tell the plugin its route and its method
+  ansible.builtin.copy:
+    content: "{{ {'route': probe_reset_route, 'method': probe_method} | to_json }}\n"
+    dest: "{{ probe_plugin_dir }}/settings.json"
+    owner: "{{ hermes_user }}"
+    group: "{{ hermes_group }}"
+    mode: "0640"
+
+- name: Read the config
+  ansible.builtin.include_tasks: read_config.yml
+
+- name: Enable the plugin
+  ansible.builtin.command:
+    argv:
+      - timeout
+      - "120"
+      - "{{ hermes_cli }}"
+      - plugins
+      - enable
+      - "{{ probe_plugin_name }}"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  register: probe_enable
+  when: probe_plugin_name not in probe_cfg_enabled
+
+- name: Read the config back
+  ansible.builtin.include_tasks: read_config.yml
+
+- name: Refuse a plugin that is not in the enabled list
+  ansible.builtin.assert:
+    that: probe_plugin_name in probe_cfg_enabled
+    fail_msg: >-
+      `hermes plugins enable {{ probe_plugin_name }}` ran and plugins.enabled does not list it.
+      {{ (probe_enable.stdout | default(''))[-400:] }} {{ (probe_enable.stderr | default(''))[-400:] }}
+    quiet: true
+
+- name: Find the gateway
+  ansible.builtin.include_tasks: gateway.yml
+
+- name: See whether the running gateway loaded it
+  ansible.builtin.include_tasks: loaded.yml
+
+- name: Remember what enabling alone achieved
+  ansible.builtin.set_fact:
+    probe_loaded_without_restart: "{{ probe_loaded | bool }}"
+
+# A changed __init__.py is not picked up by a gateway that already imported the old one, so a
+# restart is also what a re-run with new code needs.
+- name: Restart the gateway to load the plugin
+  ansible.builtin.include_tasks: restart.yml
+  when:
+    - probe_restart_to_load | bool
+    - not (probe_loaded | bool) or (probe_plugin_files is changed and probe_enable is skipped)
+
+- name: Look again after the restart
+  ansible.builtin.include_tasks: loaded.yml
+  when: probe_restart_to_load | bool
+
+- name: Refuse a plugin the running gateway has not loaded
+  ansible.builtin.assert:
+    that: probe_loaded | bool
+    fail_msg: >-
+      The plugin is in plugins.enabled and the running gateway (pid {{ probe_gateway_pid }}) has
+      not registered it: no `registered` line with that pid in {{ probe_journal }}.
+      {{ 'A restart was tried.' if (probe_restart_to_load | bool) else
+         'No restart was tried: re-run with -e probe_restart_to_load=true to restart the gateway once and look again.' }}
+      This is itself an answer to the proof's step 1. Output of `plugins enable`:
+      {{ (probe_enable.stdout | default('(already enabled, not run)'))[-600:] }}
+    quiet: true
+
+- name: Report how the plugin got loaded
+  ansible.builtin.debug:
+    msg: >-
+      plugin {{ probe_plugin_name }}: in plugins.enabled, registered by the running gateway
+      (pid {{ probe_gateway_pid }}) —
+      {{ 'after `plugins enable` alone, no restart' if (probe_loaded_without_restart | bool)
+         else 'only after a gateway restart' }}.
+      Method: {{ probe_method }}. Route it acts on: {{ probe_reset_route }}.

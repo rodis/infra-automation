@@ -1,0 +1,30 @@
+---
+# Hermes's config.yaml, parsed on the controller. READ ONLY: every write in this playbook goes
+# through `hermes config set/unset` or `hermes plugins ...`, never into the file.
+#
+# Why the file and not `hermes config get`: a boolean has to be told from the text "true"
+# (upstream tests `mirror_to_session is True`), and `config get` prints both the same way.
+#
+# `no_log`: the file holds no secret (those are in .env) but it does hold the group's chat id,
+# which is personal data, and a registered result is printed whole under -v.
+
+- name: Read Hermes's config
+  ansible.builtin.slurp:
+    src: "{{ hermes_data_dir }}/config.yaml"
+  become: true
+  become_user: "{{ hermes_user }}"
+  register: probe_cfg_raw
+  no_log: true
+
+- name: Parse it
+  ansible.builtin.set_fact:
+    probe_cfg: "{{ (probe_cfg_raw.content | b64decode | from_yaml) or {} }}"
+  no_log: true
+
+- name: Pick out the routes and the enabled plugins
+  ansible.builtin.set_fact:
+    probe_cfg_routes: >-
+      {{ ((((probe_cfg.platforms | default({}, true)).webhook | default({}, true)).extra
+           | default({}, true)).routes | default({}, true)) }}
+    probe_cfg_enabled: "{{ (probe_cfg.plugins | default({}, true)).enabled | default([], true) }}"
+  no_log: true

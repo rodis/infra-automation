@@ -1,0 +1,32 @@
+---
+# Has the RUNNING gateway loaded the plugin? The plugin writes a `registered` line with its
+# process id into its journal whenever `register()` runs. A `hermes` CLI command loads plugins
+# too, so only a line carrying the gateway's own process id counts.
+#
+# This proves the plugin's code ran inside the gateway. It does not prove the hook fires on a
+# delivery; that is what `probe_action=post` is for.
+
+- name: Wait for the gateway to register the plugin
+  ansible.builtin.command:
+    cmd: cat {{ probe_journal | quote }}
+  become: true
+  become_user: "{{ hermes_user }}"
+  register: probe_journal_now
+  changed_when: false
+  failed_when: false
+  until: (probe_gateway_pid | int) in probe_registered_pids
+  retries: "{{ probe_loaded_retries | default(6) }}"
+  delay: "{{ probe_loaded_delay | default(5) }}"
+  vars:
+    probe_registered_pids: >-
+      {{ (probe_journal_now.stdout | default('')).splitlines() | select('match', '^\{')
+         | map('from_json') | selectattr('kind', 'defined') | selectattr('kind', 'equalto', 'registered')
+         | map(attribute='pid') | map('int') | list }}
+
+- name: Remember whether it loaded
+  ansible.builtin.set_fact:
+    probe_loaded: >-
+      {{ (probe_gateway_pid | int) in
+         ((probe_journal_now.stdout | default('')).splitlines() | select('match', '^\{')
+          | map('from_json') | selectattr('kind', 'defined') | selectattr('kind', 'equalto', 'registered')
+          | map(attribute='pid') | map('int') | list) }}

@@ -1,0 +1,143 @@
+---
+# The two throwaway routes, written leaf by leaf with `hermes config set` the way the role writes
+# its topic routes: closed first, opened last, nothing written when nothing differs.
+
+- name: Refuse a probe with no throwaway topic
+  ansible.builtin.assert:
+    that:
+      - (probe_thread_id | string | trim) is match('^[0-9]+$')
+      - (probe_thread_id | string | trim | int) > 1
+    fail_msg: >-
+      Pass -e probe_thread_id=<the throwaway topic's thread id>. Got "{{ probe_thread_id }}".
+      It must be a number above 1: thread 1 is General, and a route with no thread delivers there.
+    quiet: true
+
+- name: Read the home channel from Hermes's own environment
+  ansible.builtin.shell:
+    cmd: sed -n 's/^TELEGRAM_HOME_CHANNEL=//p' {{ (hermes_data_dir ~ '/.env') | quote }} | head -n 1
+  become: true
+  become_user: "{{ hermes_user }}"
+  register: probe_home_channel
+  changed_when: false
+  no_log: true
+  when: probe_chat_id | string | trim | length == 0
+
+- name: Settle the chat id
+  ansible.builtin.set_fact:
+    probe_chat: >-
+      {{ (probe_chat_id | string | trim) if (probe_chat_id | string | trim | length > 0)
+         else (probe_home_channel.stdout | default('') | trim) }}
+  no_log: true
+
+- name: Refuse a probe with no chat to deliver into
+  ansible.builtin.assert:
+    that: (probe_chat | string) is match('^-?[0-9]+$')
+    fail_msg: >-
+      No chat id: -e probe_chat_id was not given and TELEGRAM_HOME_CHANNEL is not a number in
+      {{ hermes_data_dir }}/.env.
+    quiet: true
+
+- name: Read the config before touching it
+  ansible.builtin.include_tasks: read_config.yml
+
+# The reset route resets the session of whatever topic it names. A live topic's thread id here
+# would wipe the Cleaning or Pay conversation in the middle of the proof.
+- name: Refuse a thread id that a live route already delivers into
+  ansible.builtin.assert:
+    that: (probe_thread_id | string | trim) not in probe_live_threads
+    fail_msg: >-
+      Thread {{ probe_thread_id }} is already the topic of another route on this host. The probe
+      resets the session of the topic it is given, so it needs a throwaway topic of its own.
+    quiet: true
+  vars:
+    probe_live_threads: >-
+      {{ probe_cfg_routes | dict2items
+         | rejectattr('key', 'in', [probe_reset_route, probe_ask_route])
+         | map(attribute='value') | select('mapping')
+         | map(attribute='deliver_extra', default={}) | select('mapping')
+         | map(attribute='message_thread_id', default='') | map('string') | list }}
+
+- name: Work out what differs
+  ansible.builtin.set_fact:
+    probe_differs_now: "{{ (probe_differs | trim).split(',') | select | list }}"
+
+- name: Close a route before changing it
+  ansible.builtin.command:
+    argv:
+      - "{{ hermes_cli }}"
+      - config
+      - set
+      - "{{ probe_route_base }}.{{ item.name }}.enabled"
+      - "false"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  loop: "{{ probe_routes }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: probe_differs_now | select('match', '^' ~ (item.name | regex_escape) ~ '/') | list | length > 0
+
+- name: Set the leaves that differ, thread id before delivery
+  ansible.builtin.command:
+    argv:
+      - "{{ hermes_cli }}"
+      - config
+      - set
+      - "{{ probe_route_base }}.{{ item.0.name }}.{{ item.1.key }}"
+      - "{{ item.1.want | string | trim }}"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  loop: "{{ probe_routes | subelements('leaves') }}"
+  loop_control:
+    label: "{{ item.0.name }}.{{ item.1.key }}"
+  when: (item.0.name ~ '/' ~ item.1.key) in probe_differs_now
+
+- name: Read the config back
+  ansible.builtin.include_tasks: read_config.yml
+
+# Failing here leaves the routes closed (enabled: false), which is the safe half-built state:
+# a POST is answered 403 and nothing runs. `remove` takes them off.
+- name: Refuse to open a route unless every leaf reads back
+  ansible.builtin.assert:
+    that: (probe_differs | trim) | length == 0
+    fail_msg: >-
+      These leaves did not read back as they were set: {{ probe_differs | trim }}. A boolean
+      stored as text counts as wrong. The routes are left closed; run probe_action=remove.
+    quiet: true
+
+- name: Open the routes
+  ansible.builtin.command:
+    argv:
+      - "{{ hermes_cli }}"
+      - config
+      - set
+      - "{{ probe_route_base }}.{{ item.name }}.enabled"
+      - "true"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  loop: "{{ probe_routes }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: >-
+    (probe_differs_now | select('match', '^' ~ (item.name | regex_escape) ~ '/') | list | length > 0)
+    or (probe_cfg_routes.get(item.name) or {}).get('enabled') is not sameas true
+
+# Every `config set` restarted the listener, and one route the gateway rejects keeps it down for
+# every route. Do not end the run assuming it came back.
+- name: Wait for the webhook listener after the route changes
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ hermes_webhook_port }}/health"
+    return_content: true
+  register: probe_health
+  until: probe_health.status == 200
+  retries: 12
+  delay: 5
+  changed_when: false

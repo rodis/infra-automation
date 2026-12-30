@@ -1,0 +1,11 @@
+name: topic-reset-probe
+label: Topic reset probe (throwaway)
+kind: standalone
+version: 0.0.1
+description: >
+  THROWAWAY, for the host proof of ticket agent-topic-context-binding. Sees one webhook route
+  in pre_gateway_dispatch, resets the session of the Telegram topic that route names, and drops
+  the delivery. Every other delivery passes untouched. Not the real plugin; remove after the proof.
+author: infra-automation
+provides_hooks:
+  - pre_gateway_dispatch
