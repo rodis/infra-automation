@@ -262,10 +262,17 @@
           - >-
             hermes_telegram_cleaning_thread_id != hermes_telegram_cleaning_pay_thread_id
             or hermes_telegram_cleaning_thread_id | length == 0
+          # The invoice topic is the home channel's (the role builds the invoice routes on it
+          # whenever it is present), and it is a conversation of its own.
+          - >-
+            hermes_telegram_home_channel_thread_id | length == 0
+            or hermes_telegram_home_channel_thread_id
+               not in [hermes_telegram_cleaning_thread_id, hermes_telegram_cleaning_pay_thread_id]
         fail_msg: >-
           HERMES_TELEGRAM_CLEANING_THREAD_ID and HERMES_TELEGRAM_CLEANING_PAY_THREAD_ID must each
           be digits only — the middle number of a link to any message in that topic
-          (https://t.me/c/<group>/<THREAD>/<message>) — and must not be the same topic.
+          (https://t.me/c/<group>/<THREAD>/<message>) — and must not be the same topic, nor the
+          home channel's topic (HERMES_TELEGRAM_HOME_THREAD_ID), which is the invoice's.
         quiet: true
 
     # --- inventory and host ---------------------------------------------------------------
@@ -521,8 +528,9 @@
           hermes_telegram_home_channel: "{{ hermes_telegram_home_channel }}"
           hermes_telegram_home_channel_thread_id: "{{ hermes_telegram_home_channel_thread_id }}"
           hermes_telegram_home_channel_name: "{{ hermes_telegram_home_channel_name }}"
-          # The routes the reconciler posts to. Tied to Telegram being on, because a route
-          # with no delivery target is a webhook that accepts a fact and tells nobody.
+          # The SUBSCRIBED routes. The role's list is empty since 2026-12-31 (`invoice-closed`
+          # became a topic route) and its task file passes with nothing to do. Still tied to
+          # Telegram being on, for the day a route is subscribed again.
           hermes_webhook_routes_enabled: "{{ hermes_telegram_enabled | bool }}"
           # The routes that ask a question, each into its own topic. On only with a thread id.
           hermes_webhook_static_routes_enabled: "{{ hermes_webhook_static_routes_enabled | bool }}"
@@ -562,6 +570,11 @@
           {{ ('Pay routes ON: recap and pay question go to topic ' ~ hermes_telegram_cleaning_pay_thread_id ~ '.')
              if (hermes_webhook_pay_routes_enabled | bool)
              else 'Pay routes OFF: no HERMES_TELEGRAM_CLEANING_PAY_THREAD_ID.' }}
+          {{ ('Invoice routes ON: figures, PDF link and closing notice go to topic '
+              ~ hermes_telegram_home_channel_thread_id ~ ' (the home channel\'s). The role turns them on
+              from that thread id; nothing else is passed.')
+             if ((hermes_telegram_enabled | bool) and hermes_telegram_home_channel_thread_id | length > 0)
+             else 'Invoice routes OFF: no HERMES_TELEGRAM_HOME_THREAD_ID, so the invoice has no route to the owner.' }}
           {{ 'Agent tools ON: the agent can call the tools the service lists.'
              if (hermes_mcp_agent_tools_enabled | bool)
              else ('Agent tools OFF' ~

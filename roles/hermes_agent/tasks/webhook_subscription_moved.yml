@@ -1,0 +1,118 @@
+---
+# ONE subscribed route that became a topic route: its old subscription is removed. Included once
+# per name of `hermes_webhook_subscriptions_moved` that is among this run's topic routes, as
+# `hermes_moved`, at the end of `webhook_static_routes.yml`.
+#
+# WHY REMOVE IT AT ALL. A config route wins over a subscribed one of the same name, so once the
+# topic route is open the subscription does nothing. But it is still there: it shows in
+# `hermes webhook list`, which then describes a delivery into General that no longer happens,
+# and it would start delivering into General again the day the config route was removed.
+#
+# THE ORDER IS THE POINT. The subscription is the only thing answering this name until the
+# config route is open, so it goes SECOND. The config route is read again here, from Hermes and
+# not from this run's memory of having set it: it must be open and carry its thread id. If it
+# does not, nothing is removed and the run fails.
+#
+# `hermes webhook remove`, never an edit of webhook_subscriptions.json (owner, 2026-12-10: the
+# schema is upstream's and the file holds the routes' HMAC secrets).
+#
+# ABSENT IS SUCCESS, and the usual case: after the first run this reads the list, finds nothing
+# and writes nothing. `remove` on a name that is not there prints a note and exits 0 (read from
+# upstream `main` on 2026-12-31, not seen on the installed revision), but it is not called then.
+#
+# No restart is asked for. Whether or not the running gateway drops the subscription at once,
+# the config route of the same name already wins.
+
+- name: "Read the topic route {{ hermes_moved }} as Hermes has it"
+  ansible.builtin.command:
+    argv:
+      - "{{ hermes_cli }}"
+      - config
+      - get
+      - "platforms.webhook.extra.routes.{{ hermes_moved }}.{{ item }}"
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  loop:
+    - enabled
+    - deliver_extra.message_thread_id
+    - deliver
+  register: hermes_moved_route
+  changed_when: false
+  failed_when: false
+
+- name: "Refuse to remove the subscription {{ hermes_moved }} before its topic route is open"
+  ansible.builtin.assert:
+    that:
+      - (hermes_moved_route.results[0].stdout | default('') | trim | lower) == 'true'
+      - >-
+        (hermes_moved_route.results[1].stdout | default('') | trim)
+        == (hermes_webhook_topic_routes | selectattr('name', 'equalto', hermes_moved) | first).thread_id | string | trim
+      - (hermes_moved_route.results[2].stdout | default('') | trim) == 'telegram'
+    fail_msg: >-
+      The topic route {{ hermes_moved }} does not read back open, delivering to telegram, with
+      its thread id (enabled "{{ hermes_moved_route.results[0].stdout | default('') | trim }}",
+      thread "{{ hermes_moved_route.results[1].stdout | default('') | trim }}",
+      deliver "{{ hermes_moved_route.results[2].stdout | default('') | trim }}"). The subscribed
+      route of the same name is left in place, because it is the only one that would answer.
+    quiet: true
+
+- name: "Read the subscribed routes, looking for {{ hermes_moved }}"
+  ansible.builtin.command:
+    argv: ["timeout", "60", "{{ hermes_cli }}", "webhook", "list"]
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  register: hermes_moved_list
+  changed_when: false
+
+# The name as a whole word: `invoice-closed` must not be found inside `invoice-closed-2`.
+- name: "Remove the subscription {{ hermes_moved }}"
+  ansible.builtin.command:
+    argv: ["timeout", "60", "{{ hermes_cli }}", "webhook", "remove", "{{ hermes_moved }}"]
+    stdin: "y"
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  register: hermes_moved_remove
+  when: hermes_moved_list.stdout is search('(^|[^a-z0-9-])' ~ (hermes_moved | regex_escape) ~ '($|[^a-z0-9-])')
+
+- name: "Read the subscribed routes after removing {{ hermes_moved }}"
+  ansible.builtin.command:
+    argv: ["timeout", "60", "{{ hermes_cli }}", "webhook", "list"]
+    stdin: ""
+  become: true
+  become_user: "{{ hermes_user }}"
+  environment:
+    HOME: "{{ hermes_home }}"
+  register: hermes_moved_list_after
+  changed_when: false
+  when: hermes_moved_remove is not skipped
+
+- name: "Refuse a subscription {{ hermes_moved }} that is still listed"
+  ansible.builtin.assert:
+    that: >-
+      hermes_moved_list_after.stdout is not
+      search('(^|[^a-z0-9-])' ~ (hermes_moved | regex_escape) ~ '($|[^a-z0-9-])')
+    fail_msg: >-
+      `hermes webhook remove {{ hermes_moved }}` ran and `hermes webhook list` still shows it.
+      Nothing is broken by this: the topic route of the same name wins. But the list now
+      describes a delivery into General that does not happen.
+      {{ (hermes_moved_remove.stdout | default(''))[-300:] }}
+      {{ (hermes_moved_remove.stderr | default(''))[-300:] }}
+    quiet: true
+  when: hermes_moved_remove is not skipped
+
+- name: "Report the subscription {{ hermes_moved }}"
+  ansible.builtin.debug:
+    msg: >-
+      subscribed route {{ hermes_moved }}:
+      {{ 'already absent, nothing removed' if hermes_moved_remove is skipped
+         else 'removed with `hermes webhook remove`' }};
+      the topic route of that name delivers into topic
+      {{ hermes_moved_route.results[1].stdout | default('') | trim }}.

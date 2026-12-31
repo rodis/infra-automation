@@ -443,7 +443,7 @@
   - name: Converge the routes that deliver into a topic
     ansible.builtin.include_tasks: webhook_static_routes.yml
     when:
-      - (hermes_webhook_static_routes_enabled | bool) or (hermes_webhook_pay_routes_enabled | bool)
+      - hermes_webhook_topic_routes_enabled | bool
       - hermes_telegram_enabled | bool
 
   # --- record what actually landed ---------------------------------------------------------
