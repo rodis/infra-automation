@@ -432,6 +432,12 @@
       - hermes_webhook_routes_enabled | bool
       - hermes_telegram_enabled | bool
 
+  # Before the topic routes, so that a reset route is never opened on a host without the plugin
+  # that acts on it.
+  - name: Install the plugin that resets a topic's session
+    ansible.builtin.include_tasks: topic_reset_plugin.yml
+    when: hermes_topic_reset_active | bool
+
   # After the subscribed routes, and separate from them: these are written into the config, can
   # name a topic, and are refused outright when they could not.
   - name: Converge the routes that deliver into a topic
@@ -484,3 +490,27 @@
         hermes-agent revision {{ hermes_revision.stdout | default('unknown') }}
         (channel {{ hermes_channel }}, unpinned by upstream's design) —
         gateway {{ 'healthy' if (hermes_health.json.status | default('') == 'ok') else 'not probed' }}
+
+  # --- after the restart -------------------------------------------------------------------
+  #
+  # Everything above was checked against the gateway as it was. A changed `.env`, setting or
+  # plugin file notified a restart, and handlers otherwise run at the end of the play, after the
+  # last task that could look at the result. So they are run HERE, and what has to be true of
+  # the restarted gateway is asked of the restarted gateway. Whether a plugin loads again after
+  # a restart was the one thing the proof on 2026-12-30 did not see.
+  - name: Run the restart now, if one was asked for
+    ansible.builtin.meta: flush_handlers
+
+  - name: Wait for the webhook to answer after the restart
+    ansible.builtin.uri:
+      url: "http://127.0.0.1:{{ hermes_webhook_port }}/health"
+      return_content: true
+    register: hermes_health_after
+    until: hermes_health_after.json.status | default('') == 'ok'
+    retries: 30
+    delay: 5
+    when: hermes_webhook_enabled | bool
+
+  - name: Check the running gateway loaded the topic-reset plugin
+    ansible.builtin.include_tasks: topic_reset_loaded.yml
+    when: hermes_topic_reset_active | bool

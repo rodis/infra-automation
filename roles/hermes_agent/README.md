@@ -306,7 +306,9 @@ route; it falls back to `WEBHOOK_SECRET`.
 - **A deleted or renumbered topic falls back to General** with only a warning in `gateway.log`.
   Nothing in the role can see that.
 - **The mirror needs a session to write into.** The owner creates the topic by hand (Hermes only
-  creates topics in private chats) and must have written in it once.
+  creates topics in private chats) and must have written in it once. Only once: a session that
+  was reset has a successor at once, and the next mirrored question lands in it with nothing
+  typed (see "A topic's session ends with the instance it served").
 - **`mirror_to_session` must be a boolean.** Upstream tests `is True`; the text `true` reads back
   the same and means no mirror. The role looks at how it was stored.
 - **One bad route stops the whole listener.** Routes are validated when it starts. The way out is
@@ -316,8 +318,8 @@ route; it falls back to `WEBHOOK_SECRET`.
 - **Hermes's event type is not the body's `event`.** It reads `event_type` or `type`, and logs
   `event=unknown` otherwise. Prompts here use `{dates}` and `{count}`.
 
-**The rule for the next service:** one topic, one entry in `hermes_webhook_static_routes`, its
-thread id from AWX.
+**The rule for the next service:** one topic, its question routes and its reset route in one list
+beside `hermes_webhook_static_routes`, its thread id from AWX.
 
 ### The Pay topic: templates, not agent runs
 
@@ -338,6 +340,74 @@ question when the owner answers "yes" and calls `record_cleaning_payment`.
   listener.
 - **A template cannot leave a sentence out.** `{unanswered}` is usually empty, so that sentence is
   last. A field the body does not carry stays in the message as its literal `{name}`.
+
+### A topic's session ends with the instance it served
+
+A topic lives for years; the Pay topic spans every month's payment. Its Hermes session would too,
+and the agent would answer this month's question with every earlier month in front of it. So when
+one instance of the work is finished (a month paid, the asked-about days all answered) the
+reconciler's **last step** for that instance is one more POST, to that topic's **reset route**,
+and the topic's session is replaced by a fresh one (owner, 2026-12-30). The topic and its
+messages in Telegram stay.
+
+Nothing in Hermes does this. `/new` is a command a person types and a bot does not receive its
+own messages; core resets a session on its own only after `/stop`. It is done by a plugin of
+ours, `files/topic_session_reset/`, which the role installs into
+`~/.hermes/plugins/topic-session-reset/` and enables with `hermes plugins enable`
+(`tasks/topic_reset_plugin.yml`). In `pre_gateway_dispatch` it sees the delivery, resets the
+session of (telegram, the route's chat, the route's thread) through the gateway's own `/new`
+path, and **drops the delivery**: no model run, no message.
+
+Proven on this host on 2026-12-30 (Hermes `2e0157dd93`) with a throwaway topic, route and copy of
+the plugin: the plugin loaded on `plugins enable` with no restart; the hook fired on a signed
+POST; the session was replaced in 0.3 s and the agent no longer knew a word it had been told; a
+mirrored question after the reset, with nothing typed in between, was the first row of the new
+session and its answer was understood; and with the plugin absent the topic stayed silent.
+
+| route | resets | declared in |
+| :-- | :-- | :-- |
+| `cleaning-hours-reset` | the Cleaning hours topic | `hermes_webhook_static_routes` |
+| `cleaning-pay-reset` | the Cleaning pay topic | `hermes_webhook_pay_routes` |
+
+A reset route sits in its topic's list and takes that topic's thread id and switch, so the id
+keeps one copy and the reconciler names a route and nothing else.
+
+- **A reset route is an agent-run route that delivers to a log and is not mirrored**
+  (`hermes_webhook_reset_route_defaults`), and the role refuses one marked `reset` in any other
+  shape. Agent-run, because a `deliver_only` delivery never reaches the hook. `deliver: log`,
+  because **if the plugin is missing, broken or not loaded the delivery is not dropped and the
+  route's prompt runs**: its answer then goes to `gateway.log` and the topic stays silent. The
+  cost of a broken plugin is one unseen model run per reset and a session that is not reset.
+- **The plugin acts only on the routes in `settings.json` beside it**, which the role writes from
+  the routes marked `reset`. It is read on every delivery; a missing or broken file means no
+  route.
+- **The role checks that the running gateway loaded the plugin, after its own restart.** The
+  handlers are run before the last tasks for this (`tasks/topic_reset_loaded.yml`): the plugin
+  writes its process id into `registered.json`, and the gateway's own id must be there. The
+  `hermes` CLI loads plugins too, which is why "enabled" and "a process loaded it" are not enough.
+  That a plugin loads again after a restart was not seen in the proof; this check is where it is.
+- **The role does not check that a reset still works**, and the reconciler cannot tell either:
+  the POST is answered 202 whether the plugin acted or not. The plugin reaches into the gateway
+  (`_handle_reset_command`, the session store's entries) without importing anything, so an
+  upgrade that renames those leaves it loaded and failing. Each reset writes one line to
+  `resets.jsonl` beside the plugin (the last 100, chat id masked) and to the gateway's log;
+  `"ok": false` there is the only sign. Accepted by the owner (2026-12-30): Hermes is never
+  updated by hand, so an upgrade is a deliberate event, and the thing to do after one is to look
+  at the next reset. If the `/new` path fails, the plugin falls back to the session store's own
+  reset and says so in that line (`"via": "store"`); that path was never seen on the gateway.
+- **What a reset does not clear.** Hermes's memory (`MEMORY.md`, `USER.md`) is one pair for every
+  topic and survives it, and `session_search` lets a topic's agent search every stored
+  conversation, old ones included. A reset shortens the log the agent is handed each turn. It
+  does not make the old conversations unreachable.
+- **A topic nobody has written in has no session**, and a reset of it is recorded as
+  `"ok": false`, "no stored session". Nothing is wrong.
+- **Not tested:** a reset while a turn is running in that topic. The reconciler posts it in a
+  pass after the owner's answer was recorded, never in the same request as a question.
+- **Resetting a topic by hand** is still `/new` typed in it. The reset routes exist for the
+  reconciler; there is no verb here that posts to one.
+- **To take the plugin off a host:** `hermes plugins remove topic-session-reset` as the service
+  user, and `hermes_topic_reset_enabled: false` so the role does not put it back. The role has no
+  task for this.
 
 ## The agent-tools service: what the agent can change
 
@@ -360,6 +430,18 @@ in `.env` under the name Hermes derives from the server name (`MCP_AGENT_TOOLS_A
 - **A green run proves the service and the token, not the spreadsheet.** Tools list even when
   their own secrets are missing.
 - **The service must be deployed first**: `mcp add` connects before it saves anything.
+- **A conversation that is already open does not get the new tools.** Seen in the live test on
+  2026-12-28: Hermes stores the tool list with each conversation, so after a tool is added, removed
+  or changed, a topic whose conversation was open before the run goes on with the old list. The job
+  is green, the role's own check lists the tools, and the agent in that topic still cannot call
+  them. Nothing in the role can see or fix this. A new session writes its tool list fresh on its
+  first turn (seen 2026-12-30), so the topic catches up when its session is next reset: by the
+  reconciler at the end of the instance it is serving (see "A topic's session ends with the
+  instance it served"), or at once if the owner sends **`/new`** in the topic. After a tool change
+  that cannot wait for the instance to finish, send `/new` in each affected topic; today those are
+  Cleaning hours and Cleaning pay. That a *changed* list is picked up by the new session is read
+  from that behaviour, not seen: the tools were the same on both sides of the reset that was
+  watched.
 
 ## The reconciler's read tool
 
