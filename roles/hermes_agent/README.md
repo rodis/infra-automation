@@ -331,7 +331,7 @@ Now it starts its conversations in its own topic (owner, 2026-12-31), through th
 | :-- | :-- | :-- |
 | `invoice-figures` | `deliver_only`: the first proposal, lines and subtotal as computed | `cycle_key`, `period`, `lines`, `subtotal` |
 | `invoice-pdf` | `deliver_only`: the rendered PDF's link and the total | `cycle_key`, `period`, `total`, `pdf_url`, `unread` |
-| `invoice-closed` | agent run: the closing notice, prompt unchanged | `event`, `cycle_key`, `process` |
+| `invoice-closed` | agent run: the closing notice, its old prompt with a hyphen for the dash | `event`, `cycle_key`, `process` |
 
 - **The thread id is the home channel's** (`hermes_telegram_invoice_thread_id`, which defaults to
   `hermes_telegram_home_channel_thread_id`). No new AWX or 1Password value. The switch

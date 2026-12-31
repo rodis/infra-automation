@@ -325,11 +325,11 @@ def main():
           state.get(F + "deliver_only") is True and state.get(D + "deliver_only") is True and state.get(C + "deliver_only") is False, state)
     check("no cleaning route exists when only the invoice topic is on",
           not any("cleaning" in k for k in state), state)
-    check("invoice-closed keeps the prompt it had as a subscribed route",
+    check("invoice-closed keeps the prompt it had as a subscribed route, with a hyphen for its dash, and is ASCII",
           state[C + "prompt"] == "The reconciler reports {event} for cycle {cycle_key} of process {process}. Call get_cycle_state for "
           "that cycle_key and read what is actually recorded, then tell the owner plainly that the invoice is finished: the period it "
           "covered, the total, and when the payment completed. Use only figures from the tool. Do not invent anything, and do not ask "
-          "the owner to confirm anything \u2014 this is a notification, not a question.", state[C + "prompt"])
+          "the owner to confirm anything - this is a notification, not a question." and state[C + "prompt"].isascii(), state[C + "prompt"])
     check("the figures template carries exactly the contract's fields",
           fields(state[F + "prompt"]) == ["cycle_key", "lines", "period", "subtotal"], state[F + "prompt"])
     check("the pdf template carries exactly the contract's fields",

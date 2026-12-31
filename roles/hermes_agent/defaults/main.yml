@@ -484,7 +484,10 @@ hermes_webhook_pay_routes:
 #     reconciler computed and formatted them. No model runs. Same rule as cleaning pay: an amount
 #     the system computed is never composed by the agent.
 #   * `invoice-pdf` — `deliver_only`. The rendered PDF's link and the total.
-#   * `invoice-closed` — an agent run, its prompt unchanged from when it was a subscribed route.
+#   * `invoice-closed` — an agent run, with the prompt it had as a subscribed route. One
+#     character differs: its dash is a hyphen (owner, 2026-12-31), because a topic route's
+#     prompt is read back with `config get` and compared, and a host that mangled one
+#     non-ASCII character would leave the route closed.
 #
 # EACH TEMPLATE MUST STAND ALONE. The session that hears the owner's answer is the topic's, and
 # the mirrored text is all it has seen: no prompt, no body. So each message names the invoice,
@@ -526,7 +529,7 @@ hermes_webhook_invoice_routes:
       Call get_cycle_state for that cycle_key and read what is actually recorded, then tell the
       owner plainly that the invoice is finished: the period it covered, the total, and when the
       payment completed. Use only figures from the tool. Do not invent anything, and do not ask
-      the owner to confirm anything — this is a notification, not a question.
+      the owner to confirm anything - this is a notification, not a question.
   - name: invoice-figures
     thread_id: "{{ hermes_telegram_invoice_thread_id }}"
     deliver_only: true
