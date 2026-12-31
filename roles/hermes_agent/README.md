@@ -249,24 +249,24 @@ only that a topic name could be auto-renamed. If that happens, the lever is the 
 `platforms.telegram.extra.disable_topic_auto_rename`, deliberately not set today because the
 rename path it guards is documented for DM topics and ours is a group topic.
 
-**The isolation is inbound only, and the outbound half does not exist upstream.** A message the
+**The isolation holds in both directions, and the outbound half took two tries.** A message the
 owner sends in a topic gets that topic's session, because `thread_id` is in the session key. A
-message *Hermes* sends through a webhook route cannot be aimed at a topic at all: measured against
-the deployed source on 2026-12-10, `hermes webhook subscribe` has `--deliver` and
-`--deliver-chat-id` and no thread flag, and the only writer of `deliver_extra` anywhere — CLI, web
-API, MCP tool — is `{"chat_id": ...}`. The runtime would honour `message_thread_id` if something
-set it, and the home-channel fallback carries a `thread_id` the delivery path drops. So the
-reconciler's `invoice-closed` announcement lands in the group's **General** topic, outside the
-process it is about. Accepted by the owner (2026-12-10) over hand-editing
-`~/.hermes/webhook_subscriptions.json`, which upstream owns and which also holds the route's HMAC
-secret. Task vault: `hermes-webhook-topic-delivery`.
+message *Hermes* sends through a webhook route reaches a topic only if the route is declared in
+Hermes's **config**: `hermes webhook subscribe` has `--deliver` and `--deliver-chat-id` and no
+thread flag (measured on 2026-12-10; still true of the installed v1.0.0 and of upstream v1.1.2 on
+2026-12-31), and a subscribed route therefore delivers into the group's **General** topic.
 
-**That paragraph is true of `webhook subscribe` and of `invoice-closed`, and no longer the whole
-story** — see the next section.
+On 2026-12-10 that was taken for "upstream cannot do it", and the reconciler's `invoice-closed`
+announcement landed in General for three weeks, outside the process it is about. The conclusion
+was wrong; the next section is how. Since 2026-12-31 every route this role declares is a topic
+route, `hermes_webhook_routes` (the subscribed list) is empty, and the old `invoice-closed`
+subscription is removed from the host with `hermes webhook remove` — still never by editing
+`~/.hermes/webhook_subscriptions.json`, which upstream owns and which holds the routes' HMAC
+secrets (owner, 2026-12-10). Task vault: `hermes-webhook-topic-delivery`.
 
 ### Routes that ask a question go into their own topic
 
-A notification can land in General. A question cannot, and the owner found out why on 2026-12-28:
+A question cannot land in General, and the owner found out why on 2026-12-28:
 the cleaning question arrived in General, the answer was typed there, and the agent took it for an
 answer about the invoice. General is one shared session; with more than one service it cannot tell
 whose answer it is holding. So a route that asks is delivered into its service's topic, **and if it
@@ -320,6 +320,44 @@ route; it falls back to `WEBHOOK_SECRET`.
 
 **The rule for the next service:** one topic, its question routes and its reset route in one list
 beside `hermes_webhook_static_routes`, its thread id from AWX.
+
+### The Invoice topic: the invoice talks to the owner here, not by mail
+
+Until 2026-12-31 the invoice reached the owner by mail four times a cycle and through Hermes once.
+Now it starts its conversations in its own topic (owner, 2026-12-31), through three routes in
+`hermes_webhook_invoice_routes`, all mirrored into the topic's session:
+
+| route | what it is | body fields (from `aware-reconciler`) |
+| :-- | :-- | :-- |
+| `invoice-figures` | `deliver_only`: the first proposal, lines and subtotal as computed | `cycle_key`, `period`, `lines`, `subtotal` |
+| `invoice-pdf` | `deliver_only`: the rendered PDF's link and the total | `cycle_key`, `period`, `total`, `pdf_url`, `unread` |
+| `invoice-closed` | agent run: the closing notice, prompt unchanged | `event`, `cycle_key`, `process` |
+
+- **The thread id is the home channel's** (`hermes_telegram_invoice_thread_id`, which defaults to
+  `hermes_telegram_home_channel_thread_id`). No new AWX or 1Password value. The switch
+  (`hermes_webhook_invoice_routes_enabled`) is on exactly when that id is present, so an install
+  run is all it takes. The id must differ from both cleaning topics; the role refuses otherwise.
+- **The first proposal is a template, and everything after it is the agent's.** The figures are
+  formatted by the reconciler and no model runs: an amount the system computed is never composed
+  by the agent. The owner then answers in plain words ("add the train, 45.20", "yes") and the
+  topic's agent acts through the invoice tools of the agent-tools service.
+- **Each template stands alone.** The mirrored text is all the answering session has seen. So
+  each names the invoice, shows the `cycle_key`, says how to answer, and says what a "yes"
+  approves — two gates share the topic.
+- **`{lines}` is last in the figures message.** A prompt is one line, so nothing can follow the
+  rows on a line of its own. Whether line breaks inside a body field render as lines in Telegram
+  was not verified when this was written.
+- **The PDF arrives as a link**, as the mail carried it, and it expires 7 days after rendering. A
+  route delivery is plain text: it cannot attach a file or carry a button.
+- **The old subscription is removed last** (`tasks/webhook_subscription_moved.yml`,
+  `hermes_webhook_subscriptions_moved`): only for a name among this run's topic routes, only
+  after that route reads back open on its thread, and only if `hermes webhook list` still shows
+  it. A config route wins over a subscribed one of the same name, so nothing depends on the
+  removal; it keeps the list honest and stops General coming back if the config route is ever
+  removed. With no thread id nothing is built and nothing is removed.
+- **The topic's session is not reset between cycles.** There is no `invoice-reset` route yet.
+- **A topic opened before new tools were deployed does not see them** until `/new`: Hermes stores
+  the tool list per conversation.
 
 ### The Pay topic: templates, not agent runs
 

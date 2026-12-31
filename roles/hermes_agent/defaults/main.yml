@@ -306,15 +306,13 @@ hermes_mcp_agent_tools_env_key: >-
 # say, and one that answered from memory would do what the fit-test fixture did — sound right and
 # be a day out of date.
 hermes_webhook_routes_enabled: false
-hermes_webhook_routes:
-  - name: invoice-closed
-    description: The reconciler reports that an invoice cycle finished.
-    prompt: >-
-      The reconciler reports {event} for cycle {cycle_key} of process {process}.
-      Call get_cycle_state for that cycle_key and read what is actually recorded, then tell the
-      owner plainly that the invoice is finished: the period it covered, the total, and when the
-      payment completed. Use only figures from the tool. Do not invent anything, and do not ask
-      the owner to confirm anything — this is a notification, not a question.
+
+# SUBSCRIBED routes (`hermes webhook subscribe`, tasks/webhook_routes.yml). EMPTY SINCE 2026-12-31:
+# `invoice-closed` was the only one, and it moved to the invoice topic's list further down,
+# because a subscribed route cannot name a topic and so delivered into General. The task file
+# stays, and passes with nothing to do, for a route that genuinely belongs in General.
+# An entry is `name`, `description`, `prompt`.
+hermes_webhook_routes: []
 
 # --- RESET routes: a topic's session ends with the instance it served ----------------------
 #
@@ -369,11 +367,11 @@ hermes_topic_reset_active: >-
 
 # --- routes that ASK something, delivered into their own Telegram topic --------------------
 #
-# `invoice-closed` above is a notification: it lands in General and nobody answers it. A route
-# that asks a question is different, and the owner found out how on 2026-12-28 — the question
-# arrived in General, the answer was typed there, and the agent took it for an answer about the
-# invoice. General is one shared session. So a question goes into its service's OWN topic, and if
-# it cannot, the route is not created at all.
+# The owner found out why on 2026-12-28: a question arrived in General, the answer was typed
+# there, and the agent took it for an answer about the invoice. General is one shared session.
+# So a question goes into its service's OWN topic, and if it cannot, the route is not created at
+# all. Since 2026-12-31 the invoice's own messages follow the same rule (see the INVOICE topic
+# below), and nothing this role declares delivers into General.
 #
 # These are "static" routes: written into Hermes's config leaf by leaf with `hermes config set`
 # (see tasks/webhook_static_routes.yml for why that is possible when `webhook subscribe` cannot
@@ -474,13 +472,108 @@ hermes_webhook_pay_routes:
       Did you make the payment for {months} ({amounts})?
   - "{{ hermes_webhook_reset_route_defaults | combine({'name': 'cleaning-pay-reset', 'thread_id': hermes_telegram_cleaning_pay_thread_id}) }}"
 
+# --- the INVOICE topic: the invoice talks to the owner here, not by mail --------------------
+#
+# Owner, 2026-12-31. Until then the invoice reached the owner by mail four times a cycle and
+# through Hermes once (`invoice-closed`, into General). Now the figures, the PDF link and the
+# closing notice all arrive in the invoice's own topic, and the owner answers there.
+#
+# Three routes, all mirrored into the topic's session:
+#
+#   * `invoice-figures` — `deliver_only`. The first proposal: lines and subtotal exactly as the
+#     reconciler computed and formatted them. No model runs. Same rule as cleaning pay: an amount
+#     the system computed is never composed by the agent.
+#   * `invoice-pdf` — `deliver_only`. The rendered PDF's link and the total.
+#   * `invoice-closed` — an agent run, its prompt unchanged from when it was a subscribed route.
+#
+# EACH TEMPLATE MUST STAND ALONE. The session that hears the owner's answer is the topic's, and
+# the mirrored text is all it has seen: no prompt, no body. So each message names the invoice,
+# shows the `cycle_key` the tools will be called with, says how to answer, and says what a "yes"
+# approves — two gates share this topic, and a bare yes must not be ambiguous between them.
+# What to do with the answer is the tool descriptions' job in aware-reconciler.
+#
+# THE BODY FIELDS are aware-reconciler's, fixed in the ticket (2026-12-31). All arrive as
+# formatted strings, none empty:
+#   invoice-figures: cycle_key, period, lines (one line per row, newline separated), subtotal
+#   invoice-pdf:     cycle_key, period, total, pdf_url, unread ("none" when there are none)
+# A field the body does not carry is left in the message as its literal `{name}`.
+#
+# `{lines}` IS LAST in the figures message, on purpose. A prompt is one line (`config set`), so
+# the template cannot put a line break after the rows; whatever followed `{lines}` would run on
+# from the last row. Whether the breaks INSIDE the field render as lines in Telegram was not
+# verified when this was written; the first test cycle settles it.
+#
+# `{pdf_url}` has a space on both sides, so that Telegram does not take the next character into
+# the link. Plain ASCII throughout, as for the pay templates: the prompt travels as a
+# command-line argument and is read back and compared.
+#
+# THE THREAD ID IS THE HOME CHANNEL'S. The invoice topic is the home channel's topic, so no new
+# AWX or 1Password value exists for it. It has its own name here so that the day the two part
+# ways costs one override rather than an edit of three routes.
+hermes_telegram_invoice_thread_id: "{{ hermes_telegram_home_channel_thread_id }}"
+
+# On exactly when the thread id is present. Unlike the cleaning switches this one is not passed
+# by AWX: the home channel's thread id already is, so an install run is all it takes. With no
+# thread id none of the three routes is created — and the old subscribed `invoice-closed`, if
+# the host has one, is left alone (see `hermes_webhook_subscriptions_moved`).
+hermes_webhook_invoice_routes_enabled: "{{ hermes_telegram_invoice_thread_id | string | trim | length > 0 }}"
+
+hermes_webhook_invoice_routes:
+  - name: invoice-closed
+    thread_id: "{{ hermes_telegram_invoice_thread_id }}"
+    prompt: >-
+      The reconciler reports {event} for cycle {cycle_key} of process {process}.
+      Call get_cycle_state for that cycle_key and read what is actually recorded, then tell the
+      owner plainly that the invoice is finished: the period it covered, the total, and when the
+      payment completed. Use only figures from the tool. Do not invent anything, and do not ask
+      the owner to confirm anything — this is a notification, not a question.
+  - name: invoice-figures
+    thread_id: "{{ hermes_telegram_invoice_thread_id }}"
+    deliver_only: true
+    prompt: >-
+      DreamHost invoice for {period}, cycle {cycle_key}: the figures are ready for your approval.
+      Subtotal: {subtotal}. To add an expense or correct a line, say it in plain words, for
+      example "add the train, 45.20". Reply "yes" to approve these figures for cycle {cycle_key}.
+      The lines: {lines}
+  - name: invoice-pdf
+    thread_id: "{{ hermes_telegram_invoice_thread_id }}"
+    deliver_only: true
+    prompt: >-
+      DreamHost invoice for {period}, cycle {cycle_key}: the PDF is rendered. Total: {total}.
+      PDF: {pdf_url} (this link expires 7 days after rendering). Expense rows that were not
+      read: {unread}. Reply "yes" to approve this invoice for cycle {cycle_key}. If anything is
+      wrong, do not approve: void the cycle and re-run it.
+
+# Subscribed routes that became topic routes, by name. A config route wins over a subscribed one
+# of the same name, so the old subscription is dead weight the moment the new route is open —
+# but it still shows in `hermes webhook list` and would come back to life, delivering into
+# General, if the config route were ever removed. So it is removed with `hermes webhook remove`
+# (never by editing the store; owner, 2026-12-10), ONLY for a name that is among the topic
+# routes of this run and ONLY after that route reads back open with its thread id
+# (tasks/webhook_subscription_moved.yml). Already absent is success.
+hermes_webhook_subscriptions_moved:
+  - invoice-closed
+
+# The thread id of every topic that is switched on. Used to refuse two conversations in one
+# topic: the ids here must all differ.
+hermes_webhook_topic_thread_ids: >-
+  {{ ([hermes_telegram_cleaning_thread_id | string | trim] if (hermes_webhook_static_routes_enabled | bool) else [])
+     + ([hermes_telegram_cleaning_pay_thread_id | string | trim] if (hermes_webhook_pay_routes_enabled | bool) else [])
+     + ([hermes_telegram_invoice_thread_id | string | trim] if (hermes_webhook_invoice_routes_enabled | bool) else []) }}
+
+# True when any topic is switched on: what the topic routes are converged under.
+hermes_webhook_topic_routes_enabled: >-
+  {{ (hermes_webhook_static_routes_enabled | bool) or (hermes_webhook_pay_routes_enabled | bool)
+     or (hermes_webhook_invoice_routes_enabled | bool) }}
+
 # What the role actually converges: each topic's routes, only when that topic has been switched
-# on. Separate switches because the topics arrive separately — the hours topic exists and the
-# pay topic does not yet, and the absence of one must neither create a route that asks in
-# General nor stop the other from being built.
+# on. Separate switches because the topics arrive separately — the hours topic existed before
+# the pay topic did, and the absence of one must neither create a route that asks in General nor
+# stop the others from being built.
 hermes_webhook_topic_routes: >-
   {{ (hermes_webhook_static_routes if (hermes_webhook_static_routes_enabled | bool) else [])
-     + (hermes_webhook_pay_routes if (hermes_webhook_pay_routes_enabled | bool) else []) }}
+     + (hermes_webhook_pay_routes if (hermes_webhook_pay_routes_enabled | bool) else [])
+     + (hermes_webhook_invoice_routes if (hermes_webhook_invoice_routes_enabled | bool) else []) }}
 
 # The names the plugin is told to act on: the routes marked `reset` among those converged.
 hermes_topic_reset_routes: >-

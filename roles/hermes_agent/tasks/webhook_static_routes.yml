@@ -2,8 +2,8 @@
 # Routes that deliver into a Telegram TOPIC — defined in Hermes's config, not with
 # `webhook subscribe`.
 #
-# `webhook_routes.yml` records at length that a subscribed route cannot name a topic, and that is
-# still true of `subscribe`. It never looked at the other place routes come from:
+# A subscribed route cannot name a topic (`webhook_routes.yml`). The 2026-12-10 investigation
+# that found this never looked at the other place routes come from:
 # `platforms.webhook.extra.routes` in the config ("static" routes, which win over subscribed ones
 # of the same name). A static route can carry `deliver_extra.message_thread_id`, which the runtime
 # passes to the Telegram send, and `mirror_to_session`, which copies the delivered message into
@@ -100,20 +100,19 @@
 
 # Two conversations must not share a topic (owner, 2026-12-28): the hours question and the
 # payment question are answered with a number and with a yes, and a session that holds both
-# cannot tell which one a bare reply belongs to — the same failure General had.
-- name: Refuse hours and pay in the same topic
+# cannot tell which one a bare reply belongs to — the same failure General had. The invoice
+# topic is held to the same rule (2026-12-31): its two gates are also answered with a yes.
+- name: Refuse two conversations in the same topic
   ansible.builtin.assert:
     that: >-
-      (hermes_telegram_cleaning_thread_id | string | trim)
-      != (hermes_telegram_cleaning_pay_thread_id | string | trim)
+      (hermes_webhook_topic_thread_ids | unique | list | length)
+      == (hermes_webhook_topic_thread_ids | length)
     fail_msg: >-
-      The Cleaning hours topic and the Cleaning pay topic have the same thread id. They are two
-      conversations and need two topics.
+      Two topics have the same thread id. Each is its own conversation and needs its own topic:
+      the Cleaning hours topic, the Cleaning pay topic and the Invoice topic (the home
+      channel's) must all differ, among those that are switched on.
     quiet: true
   run_once: true
-  when:
-    - hermes_webhook_static_routes_enabled | bool
-    - hermes_webhook_pay_routes_enabled | bool
 
 - name: Converge each topic route
   ansible.builtin.include_tasks: webhook_static_route.yml
@@ -213,6 +212,16 @@
   retries: 12
   delay: 5
   changed_when: false
+
+# Only now, with every topic route open and the listener answering: a subscribed route that
+# became a topic route is removed from the subscription store.
+- name: Remove the subscriptions that became topic routes
+  ansible.builtin.include_tasks: webhook_subscription_moved.yml
+  loop: >-
+    {{ hermes_webhook_subscriptions_moved
+       | select('in', hermes_webhook_topic_routes | map(attribute='name') | list) | list }}
+  loop_control:
+    loop_var: hermes_moved
 
 - name: Report the topic routes
   ansible.builtin.debug:
